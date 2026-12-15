@@ -1,0 +1,10 @@
+{
+  "geode": "4.0.0",
+  "gd": { "win": "2.2081", "android": "2.2081", "mac": "2.2081", "ios": "2.2081" },
+  "id": "gato.macro-bot",
+  "name": "Macro Bot",
+  "version": "v1.0.0",
+  "developer": "J00bpKidd",
+  "description": "Graba, guarda, carga y reproduce macros desde el menú de pausa (botón B).",
+  "tags": ["utility", "universal"]
+}
