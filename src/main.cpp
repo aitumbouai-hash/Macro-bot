@@ -1,25 +1,33 @@
 #include <Geode/Geode.hpp>
+#include <Geode/ui/GeodeUI.hpp>
 #include <Geode/modify/PauseLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
+#include <Geode/modify/GJGameLevel.hpp>
+#include <Geode/modify/EndLevelLayer.hpp>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <algorithm>
+#include <cmath>
 
 using namespace geode::prelude;
 namespace fs = std::filesystem;
 
 struct Action { int frame; int button; bool down; bool p1; };
 struct Ev { int off; bool down; };
+struct ThemeInfo { char const* tex; bool tinted; ccColor3B color; };
 
 namespace Bot {
     inline std::vector<Action> macro;
+    inline std::string macroName;
     inline bool recording = false;
     inline bool playing = false;
     inline bool injecting = false;
     inline int lastFrame = -1;
     inline size_t idx = 0;
+    inline bool completedWithBot = false;
+    inline bool forcedTest = false;
 
     // Auto Macro
     inline bool autoOn = false;
@@ -32,8 +40,26 @@ namespace Bot {
     inline int planStart = -100000;
     constexpr int HORIZON = 150;
     constexpr int REPLAN_EVERY = 75;
+    constexpr int BASE_TPS = 240;
 
+    inline bool botActive() { return recording || playing || autoOn; }
+    inline bool setB(char const* key) { return Mod::get()->getSettingValue<bool>(key); }
+    inline void clickSound() {
+        if (setB("click-sounds"))
+            FMODAudioEngine::sharedEngine()->playEffect("playSound_01.ogg", 1.f, 0.f, 1.f);
+    }
     inline int frameOf(GJBaseGameLayer* l) { return static_cast<int>(l->m_gameState.m_currentProgress); }
+
+    inline ThemeInfo theme() {
+        auto name = Mod::get()->getSettingValue<std::string>("theme");
+        if (name == "Dark")   return {"square02_001.png", true, {35, 35, 40}};
+        if (name == "Blue")   return {"square02_001.png", true, {30, 60, 130}};
+        if (name == "Purple") return {"square02_001.png", true, {70, 35, 115}};
+        if (name == "Red")    return {"square02_001.png", true, {120, 30, 35}};
+        if (name == "Green")  return {"square02_001.png", true, {30, 95, 50}};
+        if (name == "Custom") return {"square02_001.png", true, Mod::get()->getSettingValue<ccColor3B>("custom-color")};
+        return {"GJ_square01.png", false, {255, 255, 255}};
+    }
 
     inline fs::path dir() {
         auto d = fs::path(Mod::get()->getSaveDir().string()) / "macros";
@@ -69,6 +95,7 @@ namespace Bot {
         std::ofstream f(dir() / (n + ".macro"));
         if (!f) return false;
         for (auto& a : macro) f << a.frame << ' ' << a.button << ' ' << a.down << ' ' << a.p1 << '\n';
+        macroName = n;
         return true;
     }
     inline bool removeOwn(std::string const& name) {
@@ -82,7 +109,7 @@ namespace Bot {
         std::ofstream f(xdDir() / (n + ".gdr.json"));
         if (!f) return false;
         int last = macro.empty() ? 0 : macro.back().frame;
-        f << "{\"author\":\"\",\"botInfo\":{\"name\":\"Macro Bot\",\"version\":\"1.0.0\"},"
+        f << "{\"author\":\"\",\"botInfo\":{\"name\":\"Macro Bot\",\"version\":\"1.1.0\"},"
           << "\"description\":\"\",\"duration\":" << (last / 240.0) << ",\"gameVersion\":2.2091,"
           << "\"framerate\":240.0,\"inputs\":[";
         for (size_t i = 0; i < macro.size(); i++) {
@@ -101,7 +128,7 @@ namespace Bot {
         std::vector<Action> m; int fr, b, d, p;
         while (f >> fr >> b >> d >> p) m.push_back({fr, b, (bool)d, (bool)p});
         std::sort(m.begin(), m.end(), [](auto& x, auto& y){ return x.frame < y.frame; });
-        macro = std::move(m); idx = 0; lastFrame = -1;
+        macro = std::move(m); idx = 0; lastFrame = -1; macroName = name;
         return true;
     }
     inline std::vector<std::string> list() {
@@ -141,11 +168,16 @@ namespace Bot {
         out = obj.compare(p, 4, "true") == 0;
         return true;
     }
+    // Importa .gdr.json de xdBot. TPS automatico: convierte los frames si el framerate no es 240.
     inline bool importXd(fs::path const& path, std::string& outName) {
         std::ifstream f(path);
         if (!f) return false;
         std::stringstream ss; ss << f.rdbuf();
         std::string s = ss.str();
+        long long fps = BASE_TPS;
+        readNum(s, "framerate", fps);
+        if (fps <= 0) fps = BASE_TPS;
+        double scale = static_cast<double>(BASE_TPS) / static_cast<double>(fps);
         auto p = s.find("\"inputs\"");
         if (p == std::string::npos) return false;
         p = s.find('[', p);
@@ -161,7 +193,8 @@ namespace Bot {
             long long fr = 0, btn = 1; bool down = true, p2 = false;
             readNum(obj, "frame", fr); readNum(obj, "btn", btn);
             readBool(obj, "down", down); readBool(obj, "2p", p2);
-            m.push_back({(int)fr, (int)btn, down, !p2});
+            int frame = static_cast<int>(std::llround(static_cast<double>(fr) * scale));
+            m.push_back({frame, (int)btn, down, !p2});
             p = b + 1;
         }
         if (m.empty()) return false;
@@ -169,11 +202,11 @@ namespace Bot {
         auto fn = path.filename().string();
         outName = clean(fn.substr(0, fn.size() - 9));
         if (outName.empty()) outName = "imported";
-        macro = std::move(m); idx = 0; lastFrame = -1;
+        macro = std::move(m); idx = 0; lastFrame = -1; macroName = outName;
         return true;
     }
 
-    // ---- Auto Macro: simula hacia adelante y devuelve cuantos frames sobrevive ----
+    // ---- Auto Macro ----
     inline int simulate(PlayLayer* pl, std::vector<Ev> const& evs, bool startDown) {
         int start = frameOf(pl);
         auto cp = pl->createCheckpoint();
@@ -196,17 +229,17 @@ namespace Bot {
         pl->loadFromCheckpoint(cp);
         cp->release();
         pl->m_gameState.m_currentProgress = start;
-        pl->handleButton(startDown, 1, true); // restaura el estado del boton
+        pl->handleButton(startDown, 1, true);
         simulating = false;
         return survived;
     }
     inline void replan(PlayLayer* pl) {
         bool cur = curDown;
         std::vector<std::vector<Ev>> cands;
-        cands.push_back({});                                   // no cambiar nada
-        cands.push_back({{0, !cur}});                          // cambiar ahora y mantener
-        for (int t : {10, 25, 50}) cands.push_back({{0, !cur}, {t, cur}}); // clic corto
-        for (int d : {12, 30}) cands.push_back({{d, !cur}});   // esperar y cambiar
+        cands.push_back({});
+        cands.push_back({{0, !cur}});
+        for (int t : {10, 25, 50}) cands.push_back({{0, !cur}, {t, cur}});
+        for (int d : {12, 30}) cands.push_back({{d, !cur}});
         int bestLen = -1; size_t best = 0;
         for (size_t c = 0; c < cands.size(); c++) {
             int len = simulate(pl, cands[c], cur);
@@ -224,7 +257,7 @@ namespace Bot {
     inline void startAuto() {
         auto pl = PlayLayer::get();
         if (!pl) return;
-        macro.clear(); idx = 0; lastFrame = -1;
+        macro.clear(); macroName.clear(); idx = 0; lastFrame = -1;
         playing = false; recording = true; autoOn = true;
         curDown = false; plan.clear(); planIdx = 0; planStart = -100000;
         if (!pl->m_isPracticeMode) pl->togglePracticeMode(true);
@@ -235,6 +268,7 @@ namespace Bot {
     }
 }
 
+// ---------------- Hooks del juego ----------------
 class $modify(BotGJBGL, GJBaseGameLayer) {
     void handleButton(bool down, int button, bool p1) {
         if (Bot::simulating) { GJBaseGameLayer::handleButton(down, button, p1); return; }
@@ -272,6 +306,7 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
                     Bot::injecting = true;
                     this->handleButton(a.down, a.button, a.p1);
                     Bot::injecting = false;
+                    if (a.down) Bot::clickSound();
                 }
             }
         }
@@ -280,7 +315,34 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
 };
 
 class $modify(BotPlayLayer, PlayLayer) {
+    void setupHasCompleted() {
+        PlayLayer::setupHasCompleted();
+        if (!m_uiLayer) return;
+        auto win = CCDirector::get()->getWinSize();
+
+        auto dot = CCDrawNode::create();
+        dot->drawDot({0.f, 0.f}, 3.f, ccc4f(1.f, 0.f, 0.f, 1.f));
+        dot->setPosition({8.f, win.height - 8.f});
+        dot->setID("cheat-dot"_spr);
+        dot->setVisible(false);
+        m_uiLayer->addChild(dot, 100);
+
+        auto wm = CCLabelBMFont::create("GatoBot", "bigFont.fnt");
+        wm->setScale(1.1f);
+        wm->setOpacity(45);
+        wm->setPosition({win.width / 2, win.height / 2});
+        wm->setID("gato-watermark"_spr);
+        wm->setVisible(false);
+        m_uiLayer->addChild(wm, 100);
+    }
     void update(float dt) {
+        if (m_uiLayer && !Bot::simulating) {
+            bool active = Bot::botActive();
+            if (auto d = m_uiLayer->getChildByID("cheat-dot"_spr))
+                d->setVisible(active && Bot::setB("cheat-indicator"));
+            if (auto w = m_uiLayer->getChildByID("gato-watermark"_spr))
+                w->setVisible(active && Bot::setB("watermark"));
+        }
         if (Bot::autoOn && !Bot::simulating) {
             int f = Bot::frameOf(this);
             if (f < Bot::planStart || f >= Bot::planStart + Bot::REPLAN_EVERY)
@@ -288,6 +350,7 @@ class $modify(BotPlayLayer, PlayLayer) {
             while (Bot::planIdx < Bot::plan.size() && Bot::planStart + Bot::plan[Bot::planIdx].off <= f) {
                 Bot::curDown = Bot::plan[Bot::planIdx].down;
                 this->handleButton(Bot::curDown, 1, true);
+                if (Bot::curDown) Bot::clickSound();
                 Bot::planIdx++;
             }
         }
@@ -300,14 +363,26 @@ class $modify(BotPlayLayer, PlayLayer) {
     }
     void levelComplete() {
         if (Bot::simulating) { Bot::simDone = true; return; }
+        bool used = Bot::botActive();
         if (Bot::autoOn) Bot::stopAuto("Auto Macro finished the level!", true);
         else if (Bot::recording) {
             Bot::recording = false;
             Notification::create("Macro recorded (level complete)", NotificationIcon::Success)->show();
         }
+        Bot::completedWithBot = used;
+        if (used && Bot::setB("auto-safe-mode") && !m_isTestMode) {
+            m_isTestMode = true; // en modo de prueba no se guarda nada
+            Bot::forcedTest = true;
+        }
         PlayLayer::levelComplete();
     }
+    void resetLevel() {
+        if (Bot::forcedTest) { m_isTestMode = false; Bot::forcedTest = false; }
+        Bot::completedWithBot = false;
+        PlayLayer::resetLevel();
+    }
     void onQuit() {
+        if (Bot::forcedTest) { m_isTestMode = false; Bot::forcedTest = false; }
         Bot::recording = false;
         Bot::autoOn = false;
         Bot::lastFrame = -1;
@@ -315,25 +390,116 @@ class $modify(BotPlayLayer, PlayLayer) {
     }
 };
 
+// Auto Safe Mode: no guardar porcentaje mientras el bot esta activo
+class $modify(BotLevel, GJGameLevel) {
+    void savePercentage(int percent, bool isPracticeMode, int clicks, int attempts, bool isChkValid) {
+        if (Bot::setB("auto-safe-mode") && (Bot::botActive() || Bot::completedWithBot)) return;
+        GJGameLevel::savePercentage(percent, isPracticeMode, clicks, attempts, isChkValid);
+    }
+};
+
+// Mensaje final: NO se puede desactivar
+class $modify(BotEnd, EndLevelLayer) {
+    void customSetup() {
+        EndLevelLayer::customSetup();
+        if (!Bot::completedWithBot) return;
+        auto win = CCDirector::get()->getWinSize();
+        auto lbl = CCLabelBMFont::create("Completed with macro - GatoBot", "goldFont.fnt");
+        lbl->setScale(.5f);
+        lbl->setPosition({win.width / 2, 16.f});
+        this->addChild(lbl, 100);
+    }
+};
+
+// ---------------- Interfaz ----------------
 static ButtonSprite* mkSpr(char const* t, int w, char const* tex, float h = 30.f, float sc = .7f) {
     return ButtonSprite::create(t, w, true, "goldFont.fnt", tex, h, sc);
 }
+static void fitLabel(CCLabelBMFont* l, float maxW, float maxScale) {
+    l->setScale(maxScale);
+    float cw = l->getContentSize().width * maxScale;
+    if (cw > maxW && l->getContentSize().width > 0.f)
+        l->setScale(maxW / l->getContentSize().width);
+}
+static CCNode* frameIcon(char const* frame, float scale) {
+    if (CCSpriteFrameCache::get()->spriteFrameByName(frame)) {
+        auto s = CCSprite::createWithSpriteFrameName(frame);
+        s->setScale(scale);
+        return s;
+    }
+    return nullptr;
+}
 
-class SavePopup : public Popup {
+// Base de todos los menus: aplica el tema elegido en los ajustes
+class BotBase : public Popup {
+protected:
+    bool initBase(float w, float h, char const* title) {
+        auto th = Bot::theme();
+        if (!Popup::init(w, h, th.tex)) return false;
+        if (th.tinted) m_bgSprite->setColor(th.color);
+        this->setTitle(title);
+        return true;
+    }
+    static CCNode* makePanel(float w, float h) {
+        auto p = CCScale9Sprite::create("square02_001.png", {0, 0, 80, 80});
+        p->setContentSize({w, h});
+        p->setColor({0, 0, 0});
+        p->setOpacity(100);
+        return p;
+    }
+    // Fila fija: nombre a la izquierda, boton a la derecha
+    CCNode* makeRow(float w, float rowH, std::string const& text, ButtonSprite* spr,
+                    SEL_MenuHandler cb, char const* key, std::string const& value) {
+        auto row = CCNode::create();
+        row->setContentSize({w, rowH});
+        auto bg = makePanel(w, rowH);
+        bg->setPosition({w / 2, rowH / 2});
+        row->addChild(bg);
+        auto lbl = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
+        fitLabel(lbl, w - 150.f, .6f);
+        lbl->setAnchorPoint({0, .5f});
+        lbl->setPosition({14.f, rowH / 2});
+        row->addChild(lbl);
+        auto menu = CCMenu::create();
+        menu->setContentSize({w, rowH});
+        menu->setPosition({0, 0});
+        auto btn = CCMenuItemSpriteExtra::create(spr, this, cb);
+        btn->setPosition({w - 70.f, rowH / 2});
+        btn->setUserObject(key, CCString::create(value));
+        menu->addChild(btn);
+        row->addChild(menu);
+        return row;
+    }
+    // Lista con scroll y orden definido por nosotros
+    ScrollLayer* makeScroll(float w, float h, std::vector<CCNode*> const& rows) {
+        auto scroll = ScrollLayer::create({w, h});
+        auto content = scroll->m_contentLayer;
+        content->setLayout(ColumnLayout::create()
+            ->setAxisReverse(true)
+            ->setAxisAlignment(AxisAlignment::End)
+            ->setAutoGrowAxis(h)
+            ->setGap(6.f));
+        for (auto r : rows) content->addChild(r);
+        content->updateLayout();
+        scroll->moveToTop();
+        return scroll;
+    }
+};
+
+class SavePopup : public BotBase {
     TextInput* m_input = nullptr;
 protected:
     bool init() {
-        if (!Popup::init(320.f, 180.f)) return false;
-        this->setTitle("Save macro");
+        if (!initBase(340.f, 190.f, "Save macro")) return false;
         auto sz = m_mainLayer->getContentSize();
-        m_input = TextInput::create(240.f, "Macro name");
-        m_input->setPosition({sz.width / 2, sz.height / 2 + 15});
+        m_input = TextInput::create(250.f, "Macro name");
+        m_input->setPosition({sz.width / 2, sz.height / 2 + 18});
         m_input->setString(Bot::levelName());
         m_mainLayer->addChild(m_input);
-        auto cancel = CCMenuItemSpriteExtra::create(mkSpr("Cancel", 100, "GJ_button_06.png"), this, menu_selector(SavePopup::onCancel));
-        auto ok = CCMenuItemSpriteExtra::create(mkSpr("Save", 100, "GJ_button_01.png"), this, menu_selector(SavePopup::onSave));
-        cancel->setPosition({sz.width / 2 - 65, 35});
-        ok->setPosition({sz.width / 2 + 65, 35});
+        auto cancel = CCMenuItemSpriteExtra::create(mkSpr("Cancel", 110, "GJ_button_06.png"), this, menu_selector(SavePopup::onCancel));
+        auto ok = CCMenuItemSpriteExtra::create(mkSpr("Save", 110, "GJ_button_01.png"), this, menu_selector(SavePopup::onSave));
+        cancel->setPosition({sz.width / 2 - 70, 38});
+        ok->setPosition({sz.width / 2 + 70, 38});
         m_buttonMenu->addChild(cancel);
         m_buttonMenu->addChild(ok);
         return true;
@@ -358,14 +524,12 @@ public:
     }
 };
 
-// Lista de macros: modo Load o modo Delete
-class MacroListPopup : public Popup {
+class MacroListPopup : public BotBase {
     bool m_delete = false;
 protected:
     bool init(bool del) {
         m_delete = del;
-        if (!Popup::init(460.f, 280.f)) return false;
-        this->setTitle(del ? "Delete macro" : "Load macro");
+        if (!initBase(480.f, 290.f, del ? "Delete macro" : "Load macro")) return false;
         auto sz = m_mainLayer->getContentSize();
         auto names = Bot::list();
         if (names.empty()) {
@@ -374,30 +538,15 @@ protected:
             m_mainLayer->addChild(l);
             return true;
         }
-        float w = sz.width - 50.f, h = sz.height - 70.f, rowH = 44.f;
-        auto scroll = ScrollLayer::create({w, h});
-        scroll->setPosition({25.f, 18.f});
-        float total = std::max(rowH * names.size(), h);
-        scroll->m_contentLayer->setContentSize({w, total});
-        float y = total - rowH / 2;
+        float w = sz.width - 60.f, h = sz.height - 80.f, rowH = 42.f;
+        std::vector<CCNode*> rows;
         for (auto& n : names) {
-            auto lbl = CCLabelBMFont::create(n.c_str(), "bigFont.fnt");
-            lbl->limitLabelWidth(w - 150.f, .6f, .2f);
-            lbl->setAnchorPoint({0, .5f});
-            lbl->setPosition({10.f, y});
-            scroll->m_contentLayer->addChild(lbl);
-            auto rowMenu = CCMenu::create();
-            rowMenu->setPosition({0, 0});
-            auto spr = del ? mkSpr("Delete", 90, "GJ_button_06.png", 30.f, .6f)
-                           : mkSpr("Load", 90, "GJ_button_01.png", 30.f, .6f);
-            auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(MacroListPopup::onPick));
-            btn->setPosition({w - 60.f, y});
-            btn->setUserObject("name", CCString::create(n));
-            rowMenu->addChild(btn);
-            scroll->m_contentLayer->addChild(rowMenu);
-            y -= rowH;
+            auto spr = del ? mkSpr("Delete", 100, "GJ_button_06.png", 28.f, .6f)
+                           : mkSpr("Load", 100, "GJ_button_01.png", 28.f, .6f);
+            rows.push_back(makeRow(w, rowH, n, spr, menu_selector(MacroListPopup::onPick), "name", n));
         }
-        scroll->m_contentLayer->setPositionY(h - total);
+        auto scroll = makeScroll(w, h, rows);
+        scroll->setPosition({30.f, 22.f});
         m_mainLayer->addChild(scroll);
         return true;
     }
@@ -428,45 +577,29 @@ public:
     }
 };
 
-// Carpeta de xdBot
-class FolderPopup : public Popup {
+class FolderPopup : public BotBase {
 protected:
     bool init() {
-        if (!Popup::init(460.f, 280.f)) return false;
-        this->setTitle("xdBot folder");
+        if (!initBase(480.f, 290.f, "xdBot folder")) return false;
         auto sz = m_mainLayer->getContentSize();
         auto files = Bot::listXd();
         if (files.empty()) {
             auto l = CCLabelBMFont::create(Bot::xdExists() ? "No .gdr.json macros in xdBot" : "xdBot folder not found", "bigFont.fnt");
-            l->limitLabelWidth(sz.width - 40.f, .6f, .2f);
+            fitLabel(l, sz.width - 40.f, .6f);
             l->setPosition(sz / 2);
             m_mainLayer->addChild(l);
             return true;
         }
-        float w = sz.width - 50.f, h = sz.height - 70.f, rowH = 44.f;
-        auto scroll = ScrollLayer::create({w, h});
-        scroll->setPosition({25.f, 18.f});
-        float total = std::max(rowH * files.size(), h);
-        scroll->m_contentLayer->setContentSize({w, total});
-        float y = total - rowH / 2;
+        float w = sz.width - 60.f, h = sz.height - 80.f, rowH = 42.f;
+        std::vector<CCNode*> rows;
         for (auto& p : files) {
             auto fn = p.filename().string();
             auto shown = fn.substr(0, fn.size() - 9);
-            auto lbl = CCLabelBMFont::create(shown.c_str(), "bigFont.fnt");
-            lbl->limitLabelWidth(w - 160.f, .6f, .2f);
-            lbl->setAnchorPoint({0, .5f});
-            lbl->setPosition({10.f, y});
-            scroll->m_contentLayer->addChild(lbl);
-            auto rowMenu = CCMenu::create();
-            rowMenu->setPosition({0, 0});
-            auto btn = CCMenuItemSpriteExtra::create(mkSpr("Import", 100, "GJ_button_01.png", 30.f, .6f), this, menu_selector(FolderPopup::onPick));
-            btn->setPosition({w - 65.f, y});
-            btn->setUserObject("path", CCString::create(p.string()));
-            rowMenu->addChild(btn);
-            scroll->m_contentLayer->addChild(rowMenu);
-            y -= rowH;
+            rows.push_back(makeRow(w, rowH, shown, mkSpr("Import", 100, "GJ_button_01.png", 28.f, .6f),
+                menu_selector(FolderPopup::onPick), "path", p.string()));
         }
-        scroll->m_contentLayer->setPositionY(h - total);
+        auto scroll = makeScroll(w, h, rows);
+        scroll->setPosition({30.f, 22.f});
         m_mainLayer->addChild(scroll);
         return true;
     }
@@ -488,60 +621,73 @@ public:
     }
 };
 
-class BotPopup : public Popup {
+class BotPopup : public BotBase {
 protected:
     bool init() {
-        if (!Popup::init(400.f, 250.f)) return false;
-        this->setTitle("Macro Bot");
-        auto sz = m_mainLayer->getContentSize();
-        float cx = sz.width / 2, h = sz.height;
+        const float W = 440.f, H = 280.f;
+        if (!initBase(W, H, "Macro Bot")) return false;
+        float cx = W / 2;
+
+        // barra de estado
+        std::string mode = Bot::autoOn ? "Auto Macro" : Bot::recording ? "Recording" : Bot::playing ? "Playing" : "Idle";
+        std::string nm = !Bot::macroName.empty() ? Bot::macroName : (Bot::macro.empty() ? "none" : "unsaved");
+        std::string st = "Macro: " + nm + "   |   " + std::to_string(Bot::macro.size()) + " inputs   |   " + mode;
+        auto panel = makePanel(W - 110.f, 36.f);
+        panel->setPosition({cx, H - 68.f});
+        m_mainLayer->addChild(panel);
+        auto stLbl = CCLabelBMFont::create(st.c_str(), "bigFont.fnt");
+        fitLabel(stLbl, W - 140.f, .45f);
+        stLbl->setPosition({cx, H - 68.f});
+        m_mainLayer->addChild(stLbl);
+
         auto mk = [&](ButtonSprite* spr, SEL_MenuHandler hnd, CCPoint p) {
             auto b = CCMenuItemSpriteExtra::create(spr, this, hnd);
             b->setPosition(p); m_buttonMenu->addChild(b);
         };
-        mk(mkSpr("Record", 120, "GJ_button_01.png"), menu_selector(BotPopup::onRecord), {cx - 75, h - 80});
-        mk(mkSpr("Save",   120, "GJ_button_01.png"), menu_selector(BotPopup::onSave),   {cx + 75, h - 80});
-        mk(mkSpr("Load",   120, "GJ_button_01.png"), menu_selector(BotPopup::onLoad),   {cx - 75, h - 130});
-        mk(mkSpr(Bot::autoOn ? "Stop Auto" : "Auto Macro", 120, "GJ_button_02.png"),
-            menu_selector(BotPopup::onAuto), {cx + 75, h - 130});
+        // fila 1
+        mk(mkSpr("Record", 115, "GJ_button_01.png"), menu_selector(BotPopup::onRecord), {cx - 125, H - 122});
+        mk(mkSpr("Save",   115, "GJ_button_01.png"), menu_selector(BotPopup::onSave),   {cx,       H - 122});
+        mk(mkSpr("Load",   115, "GJ_button_01.png"), menu_selector(BotPopup::onLoad),   {cx + 125, H - 122});
+        // fila 2
+        mk(mkSpr(Bot::autoOn ? "Stop Auto" : "Auto Macro", 150, "GJ_button_02.png"),
+            menu_selector(BotPopup::onAuto), {cx - 80, H - 172});
 
-        // carpeta: arriba a la izquierda
+        auto tog = CCMenuItemToggler::createWithStandardSprites(this, menu_selector(BotPopup::onPlay), .75f);
+        tog->toggle(Bot::playing);
+        tog->setPosition({cx + 55, H - 172});
+        m_buttonMenu->addChild(tog);
+        auto pl = CCLabelBMFont::create("Play macro", "bigFont.fnt");
+        pl->setScale(.45f); pl->setAnchorPoint({0, .5f});
+        pl->setPosition({cx + 78, H - 172});
+        m_mainLayer->addChild(pl);
+
+        // esquinas: carpeta (arriba izq), ajustes (abajo izq), borrar (abajo der)
         CCNode* folderSpr = nullptr;
-        if (CCSpriteFrameCache::get()->spriteFrameByName("folderIcon_001.png")) {
-            auto icon = CCSprite::createWithSpriteFrameName("folderIcon_001.png");
-            folderSpr = CircleButtonSprite::create(icon, CircleBaseColor::Green, CircleBaseSize::Medium);
-        } else {
-            folderSpr = ButtonSprite::create("Folder");
-        }
+        if (auto ic = frameIcon("folderIcon_001.png", 1.f))
+            folderSpr = CircleButtonSprite::create(ic, CircleBaseColor::Green, CircleBaseSize::Medium);
+        else folderSpr = ButtonSprite::create("Folder");
         auto folderBtn = CCMenuItemSpriteExtra::create(folderSpr, this, menu_selector(BotPopup::onFolder));
-        folderBtn->setPosition({35.f, h - 35.f});
+        folderBtn->setPosition({48.f, H - 48.f});
         m_buttonMenu->addChild(folderBtn);
 
-        // borrar: abajo a la derecha
-        CCNode* trashSpr = nullptr;
-        if (CCSpriteFrameCache::get()->spriteFrameByName("GJ_trashBtn_001.png"))
-            trashSpr = CCSprite::createWithSpriteFrameName("GJ_trashBtn_001.png");
-        else
-            trashSpr = mkSpr("Delete", 80, "GJ_button_06.png", 30.f, .6f);
-        auto trashBtn = CCMenuItemSpriteExtra::create(trashSpr, this, menu_selector(BotPopup::onDelete));
-        trashBtn->setPosition({sz.width - 35.f, 35.f});
-        m_buttonMenu->addChild(trashBtn);
+        CCNode* gearSpr = frameIcon("GJ_optionsBtn02_001.png", .8f);
+        if (!gearSpr) gearSpr = mkSpr("Settings", 90, "GJ_button_04.png", 28.f, .5f);
+        auto gearBtn = CCMenuItemSpriteExtra::create(gearSpr, this, menu_selector(BotPopup::onSettings));
+        gearBtn->setPosition({48.f, 48.f});
+        m_buttonMenu->addChild(gearBtn);
 
-        auto tog = CCMenuItemToggler::createWithStandardSprites(this, menu_selector(BotPopup::onPlay), .8f);
-        tog->toggle(Bot::playing);
-        tog->setPosition({cx - 25, h - 185});
-        m_buttonMenu->addChild(tog);
-        auto l = CCLabelBMFont::create("Play", "bigFont.fnt");
-        l->setScale(.6f); l->setAnchorPoint({0, .5f});
-        l->setPosition({cx, h - 185});
-        m_mainLayer->addChild(l);
+        CCNode* trashSpr = frameIcon("GJ_trashBtn_001.png", 1.f);
+        if (!trashSpr) trashSpr = mkSpr("Delete", 80, "GJ_button_06.png", 28.f, .5f);
+        auto trashBtn = CCMenuItemSpriteExtra::create(trashSpr, this, menu_selector(BotPopup::onDelete));
+        trashBtn->setPosition({W - 48.f, 48.f});
+        m_buttonMenu->addChild(trashBtn);
         return true;
     }
     void onRecord(CCObject*) {
         auto pl = PlayLayer::get();
         if (!pl) return;
         Bot::autoOn = false;
-        Bot::macro.clear(); Bot::idx = 0; Bot::lastFrame = -1;
+        Bot::macro.clear(); Bot::macroName.clear(); Bot::idx = 0; Bot::lastFrame = -1;
         Bot::playing = false;
         Bot::recording = true;
         if (!pl->m_isPracticeMode) pl->togglePracticeMode(true);
@@ -555,6 +701,7 @@ protected:
     void onLoad(CCObject*) { MacroListPopup::create(false)->show(); }
     void onDelete(CCObject*) { MacroListPopup::create(true)->show(); }
     void onFolder(CCObject*) { FolderPopup::create()->show(); }
+    void onSettings(CCObject*) { geode::openSettingsPopup(Mod::get()); }
     void onAuto(CCObject*) {
         if (!PlayLayer::get()) return;
         if (Bot::autoOn) {
