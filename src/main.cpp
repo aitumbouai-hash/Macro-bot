@@ -4,7 +4,6 @@
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <filesystem>
 #include <fstream>
-#include <sstream>
 #include <algorithm>
 
 using namespace geode::prelude;
@@ -21,7 +20,7 @@ namespace Bot {
     inline size_t idx = 0;
 
     inline fs::path dir() {
-        auto d = Mod::get()->getSaveDir() / "macros";
+        auto d = fs::path(Mod::get()->getSaveDir().string()) / "macros";
         std::error_code ec; fs::create_directories(d, ec);
         return d;
     }
@@ -56,11 +55,10 @@ namespace Bot {
     }
 }
 
-// ---------- Lógica del bot ----------
 class $modify(BotGJBGL, GJBaseGameLayer) {
     void handleButton(bool down, int button, bool p1) {
         if (PlayLayer::get()) {
-            if (Bot::playing && !Bot::injecting) return; // bloquea clics manuales mientras reproduce
+            if (Bot::playing && !Bot::injecting) return;
             if (Bot::recording && !Bot::injecting)
                 Bot::macro.push_back({m_gameState.m_currentProgress, button, down, p1});
         }
@@ -71,7 +69,6 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
         if (PlayLayer::get()) {
             int f = m_gameState.m_currentProgress;
             if (Bot::recording) {
-                // si volvió a un frame anterior (checkpoint / reinicio), borra los frames posteriores
                 if (f < Bot::lastFrame)
                     std::erase_if(Bot::macro, [f](Action const& a){ return a.frame >= f; });
                 Bot::lastFrame = f;
@@ -101,7 +98,7 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
 class $modify(BotPlayLayer, PlayLayer) {
     void levelComplete() {
         if (Bot::recording) {
-            Bot::recording = false; // la macro se conserva al completar
+            Bot::recording = false;
             Notification::create("Macro grabada (nivel completado)", NotificationIcon::Success)->show();
         }
         PlayLayer::levelComplete();
@@ -113,11 +110,11 @@ class $modify(BotPlayLayer, PlayLayer) {
     }
 };
 
-// ---------- UI ----------
-class SavePopup : public geode::Popup<> {
+class SavePopup : public Popup {
     TextInput* m_input = nullptr;
 protected:
-    bool setup() override {
+    bool init() {
+        if (!Popup::init(260.f, 140.f)) return false;
         this->setTitle("Guardar macro");
         auto sz = m_mainLayer->getContentSize();
         m_input = TextInput::create(180.f, "Nombre de la macro");
@@ -134,23 +131,24 @@ protected:
     void onCancel(CCObject*) { this->onClose(nullptr); }
     void onSave(CCObject*) {
         if (Bot::macro.empty()) { FLAlertLayer::create("Macro Bot", "No hay nada grabado.", "OK")->show(); return; }
-        if (Bot::save(m_input->getString()))
+        if (Bot::save(std::string(m_input->getString())))
             Notification::create("Macro guardada", NotificationIcon::Success)->show();
         else
-            FLAlertLayer::create("Macro Bot", "Nombre inválido o error al guardar.", "OK")->show();
+            FLAlertLayer::create("Macro Bot", "Nombre invalido o error al guardar.", "OK")->show();
         this->onClose(nullptr);
     }
 public:
     static SavePopup* create() {
         auto r = new SavePopup();
-        if (r->initAnchored(260.f, 140.f)) { r->autorelease(); return r; }
+        if (r->init()) { r->autorelease(); return r; }
         delete r; return nullptr;
     }
 };
 
-class LoadPopup : public geode::Popup<> {
+class LoadPopup : public Popup {
 protected:
-    bool setup() override {
+    bool init() {
+        if (!Popup::init(300.f, 220.f)) return false;
         this->setTitle("Cargar macro");
         auto sz = m_mainLayer->getContentSize();
         auto names = Bot::list();
@@ -188,21 +186,22 @@ protected:
     void onLoad(CCObject* s) {
         auto name = static_cast<CCString*>(static_cast<CCNode*>(s)->getUserObject("name"))->getCString();
         if (Bot::load(name))
-            FLAlertLayer::create("Macro Bot", "Macro cargada con éxito. Ahora activa Play.", "OK")->show();
+            FLAlertLayer::create("Macro Bot", "Macro cargada con exito. Ahora activa Play.", "OK")->show();
         else
             FLAlertLayer::create("Macro Bot", "No se pudo cargar la macro.", "OK")->show();
     }
 public:
     static LoadPopup* create() {
         auto r = new LoadPopup();
-        if (r->initAnchored(300.f, 220.f)) { r->autorelease(); return r; }
+        if (r->init()) { r->autorelease(); return r; }
         delete r; return nullptr;
     }
 };
 
-class BotPopup : public geode::Popup<> {
+class BotPopup : public Popup {
 protected:
-    bool setup() override {
+    bool init() {
+        if (!Popup::init(260.f, 170.f)) return false;
         this->setTitle("Macro Bot");
         auto sz = m_mainLayer->getContentSize();
         auto mk = [&](char const* t, SEL_MenuHandler h, CCPoint p) {
@@ -235,12 +234,11 @@ protected:
         if (auto pause = CCDirector::get()->getRunningScene()->getChildByType<PauseLayer>(0))
             pause->onResume(nullptr);
         pl->resetLevel();
-        Notification::create("Grabando macro (modo práctica)", NotificationIcon::Info)->show();
+        Notification::create("Grabando macro (modo practica)", NotificationIcon::Info)->show();
     }
     void onSave(CCObject*) { SavePopup::create()->show(); }
     void onLoad(CCObject*) { LoadPopup::create()->show(); }
     void onPlay(CCObject* s) {
-        // el toggler cambia su estado después del callback: !isToggled() = nuevo estado
         bool on = !static_cast<CCMenuItemToggler*>(s)->isToggled();
         if (on && Bot::macro.empty()) {
             static_cast<CCMenuItemToggler*>(s)->toggle(false);
@@ -253,7 +251,7 @@ protected:
 public:
     static BotPopup* create() {
         auto r = new BotPopup();
-        if (r->initAnchored(260.f, 170.f)) { r->autorelease(); return r; }
+        if (r->init()) { r->autorelease(); return r; }
         delete r; return nullptr;
     }
 };
