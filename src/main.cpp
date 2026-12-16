@@ -170,13 +170,13 @@ protected:
             lbl->setAnchorPoint({0, .5f});
             lbl->setPosition({6.f, y});
             scroll->m_contentLayer->addChild(lbl);
-            auto menu = CCMenu::create();
-            menu->setPosition({0, 0});
+            auto rowMenu = CCMenu::create();
+            rowMenu->setPosition({0, 0});
             auto btn = CCMenuItemSpriteExtra::create(ButtonSprite::create("Load", 50, true, "goldFont.fnt", "GJ_button_01.png", 25.f, .6f), this, menu_selector(LoadPopup::onLoad));
             btn->setPosition({w - 38.f, y});
             btn->setUserObject("name", CCString::create(n));
-            menu->addChild(btn);
-            scroll->m_contentLayer->addChild(menu);
+            rowMenu->addChild(btn);
+            scroll->m_contentLayer->addChild(rowMenu);
             y -= rowH;
         }
         scroll->m_contentLayer->setPositionY(sz.height - 60.f - total);
@@ -263,14 +263,15 @@ class $modify(BotPause, PauseLayer) {
             CCLabelBMFont::create("B", "bigFont.fnt"), CircleBaseColor::Green, CircleBaseSize::Small);
         auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(BotPause::onBot));
         btn->setID("macro-bot-button"_spr);
-        if (auto menu = this->getChildByID("left-button-menu")) {
-            menu->addChild(btn);
-            menu->updateLayout();
+        auto leftMenu = this->getChildByID("left-button-menu");
+        if (leftMenu) {
+            leftMenu->addChild(btn);
+            leftMenu->updateLayout();
         } else {
-            auto menu = CCMenu::create();
-            menu->setPosition({30.f, 30.f});
-            menu->addChild(btn);
-            this->addChild(menu);
+            auto fallbackMenu = CCMenu::create();
+            fallbackMenu->setPosition({30.f, 30.f});
+            fallbackMenu->addChild(btn);
+            this->addChild(fallbackMenu);
         }
     }
     void onBot(CCObject*) { BotPopup::create()->show(); }
