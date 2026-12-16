@@ -59,15 +59,17 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
     void handleButton(bool down, int button, bool p1) {
         if (PlayLayer::get()) {
             if (Bot::playing && !Bot::injecting) return;
-            if (Bot::recording && !Bot::injecting)
-                Bot::macro.push_back({m_gameState.m_currentProgress, button, down, p1});
+            if (Bot::recording && !Bot::injecting) {
+                int frame = static_cast<int>(m_gameState.m_currentProgress);
+                Bot::macro.push_back({frame, button, down, p1});
+            }
         }
         GJBaseGameLayer::handleButton(down, button, p1);
     }
 
-    void processCommands(float dt) {
+    void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         if (PlayLayer::get()) {
-            int f = m_gameState.m_currentProgress;
+            int f = static_cast<int>(m_gameState.m_currentProgress);
             if (Bot::recording) {
                 if (f < Bot::lastFrame)
                     std::erase_if(Bot::macro, [f](Action const& a){ return a.frame >= f; });
@@ -91,7 +93,7 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
                 }
             }
         }
-        GJBaseGameLayer::processCommands(dt);
+        GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
     }
 };
 
