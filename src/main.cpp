@@ -403,6 +403,7 @@ class $modify(BotPlayLayer, PlayLayer) {
     void onQuit() {
         if (Bot::forcedTest) { m_isTestMode = false; Bot::forcedTest = false; }
         Bot::recording = false;
+        Bot::playing = false;
         Bot::autoOn = false;
         Bot::lastFrame = -1;
         PlayLayer::onQuit();
@@ -474,6 +475,61 @@ static CCNode* frameIcon(char const* frame, float scale) {
     return nullptr;
 }
 
+// Importa un archivo .macro o .gdr.json y lo deja cargado
+static bool importAny(fs::path const& path, std::string& outName) {
+    auto ext = path.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+    if (ext == ".macro") {
+        std::ifstream f(path);
+        if (!f) return false;
+        std::vector<Action> m; int fr, b, d, p;
+        while (f >> fr >> b >> d >> p) m.push_back({fr, b, (bool)d, (bool)p});
+        if (m.empty()) return false;
+        std::sort(m.begin(), m.end(), [](auto& x, auto& y){ return x.frame < y.frame; });
+        outName = Bot::clean(path.stem().string());
+        if (outName.empty()) outName = "imported";
+        Bot::macro = std::move(m); Bot::idx = 0; Bot::lastFrame = -1; Bot::macroName = outName;
+        return true;
+    }
+    if (ext == ".json") {
+        std::string tmp;
+        if (!Bot::importXd(path, tmp)) return false;
+        auto base = path.filename().string();
+        if (base.size() > 9 && base.substr(base.size() - 9) == ".gdr.json") base = base.substr(0, base.size() - 9);
+        else base = path.stem().string();
+        outName = Bot::clean(base);
+        if (outName.empty()) outName = "imported";
+        Bot::macroName = outName;
+        return true;
+    }
+    return false;
+}
+
+// Abre el selector de archivos del sistema
+static void pickMacroFile() {
+    static EventListener<Task<geode::Result<fs::path>>> s_listener;
+    s_listener.bind([](Task<geode::Result<fs::path>>::Event* ev) {
+        if (ev->isCancelled()) return;
+        auto v = ev->getValue();
+        if (!v) return;
+        if (!v->isOk()) {
+            Notification::create("Could not open the file", NotificationIcon::Error)->show();
+            return;
+        }
+        std::string name;
+        if (importAny(v->unwrap(), name)) {
+            Bot::saveOwn(name);
+            FLAlertLayer::create("Macro Bot",
+                ("Macro \"" + name + "\" loaded. Now enable Play.").c_str(), "OK")->show();
+        } else {
+            FLAlertLayer::create("Macro Bot", "That file is not a valid macro.", "OK")->show();
+        }
+    });
+    geode::utils::file::FilePickOptions opts;
+    opts.filters.push_back({"Macro files", {"*.macro", "*.json"}});
+    s_listener.setFilter(geode::utils::file::pick(geode::utils::file::PickMode::OpenFile, opts));
+}
+
 // Base de todos los menus: aplica el tema elegido en los ajustes
 class BotBase : public Popup {
 protected:
@@ -493,15 +549,13 @@ protected:
     }
 };
 
-// Lista en UNA sola ventana: cuadricula de 2 columnas, un boton por macro.
-// La ventana se ajusta sola al numero de macros (solo pagina si hay mas de 12).
 class ListPopup : public BotBase {
 protected:
     static constexpr int COLS = 2;
     static constexpr int ROWS_MAX = 6;
     static constexpr int PER_PAGE = COLS * ROWS_MAX;
     static constexpr float LW = 420.f;
-    std::vector<std::pair<std::string, std::string>> m_items; // texto, valor
+    std::vector<std::pair<std::string, std::string>> m_items;
     std::vector<CCNode*> m_dyn;
     CCLabelBMFont* m_pageLbl = nullptr;
     CCMenuItemSpriteExtra* m_prev = nullptr;
@@ -621,8 +675,11 @@ protected:
         if (Bot::macro.empty()) { FLAlertLayer::create("Macro Bot", "Nothing recorded yet.", "OK")->show(); return; }
         std::string name = std::string(m_input->getString());
         if (Bot::saveOwn(name)) {
+            // Al guardar, se detiene la grabacion
+            if (!Bot::autoOn) Bot::recording = false;
             bool xd = Bot::exportXd(name);
-            Notification::create(xd ? "Macro saved (also in xdBot)" : "Macro saved", NotificationIcon::Success)->show();
+            Notification::create(xd ? "Macro saved, recording stopped (also in xdBot)" : "Macro saved, recording stopped",
+                                 NotificationIcon::Success)->show();
         } else {
             FLAlertLayer::create("Macro Bot", "Invalid name or save error.", "OK")->show();
         }
@@ -673,96 +730,98 @@ public:
     }
 };
 
-class FolderPopup : public ListPopup {
-protected:
-    bool init() {
-        for (auto& p : Bot::listXd()) {
-            auto fn = p.filename().string();
-            m_items.push_back({fn.substr(0, fn.size() - 9), p.string()});
-        }
-        return initList("xdBot folder", "Tap a macro to import it",
-                        Bot::xdExists() ? "No .gdr.json macros in xdBot" : "xdBot folder not found",
-                        "GJ_button_01.png");
-    }
-    void onItem(std::string const& path) override {
-        std::string name;
-        if (Bot::importXd(fs::path(path), name)) {
-            Bot::saveOwn(name);
-            FLAlertLayer::create("Macro Bot", "Macro imported and loaded. Now enable Play.", "OK")->show();
-        } else {
-            FLAlertLayer::create("Macro Bot", "Could not read that macro.", "OK")->show();
-        }
-    }
-public:
-    static FolderPopup* create() {
-        auto r = new FolderPopup();
-        if (r->init()) { r->autorelease(); return r; }
-        delete r; return nullptr;
-    }
-};
-
+// Menu principal al estilo xdBot
 class BotPopup : public BotBase {
 protected:
-    bool init() {
-        const float W = 340.f, H = 230.f;
-        if (!initBase(W, H, "Macro Bot")) return false;
-        float cx = W / 2;
+    CCMenuItemToggler* addTog(SEL_MenuHandler h, bool on, CCPoint p, float sc = .6f) {
+        auto t = CCMenuItemToggler::createWithStandardSprites(this, h, sc);
+        t->toggle(on);
+        t->setPosition(p);
+        m_buttonMenu->addChild(t);
+        return t;
+    }
+    CCLabelBMFont* addLabel(char const* text, char const* font, CCPoint p, float scale, bool left = false) {
+        auto l = CCLabelBMFont::create(text, font);
+        l->setScale(scale);
+        if (left) l->setAnchorPoint({0.f, .5f});
+        l->setPosition(p);
+        m_mainLayer->addChild(l);
+        return l;
+    }
+    void addBtn(ButtonSprite* spr, SEL_MenuHandler h, CCPoint p) {
+        auto b = CCMenuItemSpriteExtra::create(spr, this, h);
+        b->setPosition(p);
+        m_buttonMenu->addChild(b);
+    }
+    void addPanel(float w, float h, CCPoint p) {
+        auto pn = makePanel(w, h);
+        pn->setPosition(p);
+        m_mainLayer->addChild(pn);
+    }
 
-        // barra de estado
+    bool init() {
+        const float W = 440.f, H = 262.f;
+        if (!initBase(W, H, "Macro Bot")) return false;
+
+        // ---- Panel Macro (arriba izquierda) ----
+        addPanel(200.f, 128.f, {115.f, 160.f});
+        addLabel("Macro", "goldFont.fnt", {115.f, 206.f}, .6f);
+        std::string act = "Actions: " + std::to_string(Bot::macro.size());
+        addLabel(act.c_str(), "bigFont.fnt", {28.f, 206.f}, .28f, true);
+
+        addTog(menu_selector(BotPopup::onRecordTog), Bot::recording, {72.f, 178.f}, .75f);
+        addTog(menu_selector(BotPopup::onPlay), Bot::playing, {158.f, 178.f}, .75f);
+        addLabel("Record", "bigFont.fnt", {72.f, 152.f}, .32f);
+        addLabel("Play", "bigFont.fnt", {158.f, 152.f}, .32f);
+
+        addBtn(mkSpr("Save",   54, "GJ_button_01.png", 26.f, .55f), menu_selector(BotPopup::onSave),   {45.f, 120.f});
+        addBtn(mkSpr("Load",   54, "GJ_button_01.png", 26.f, .55f), menu_selector(BotPopup::onLoad),   {115.f, 120.f});
+        addBtn(mkSpr("Delete", 54, "GJ_button_06.png", 26.f, .55f), menu_selector(BotPopup::onDelete), {185.f, 120.f});
+
+        // ---- Panel Tools (abajo izquierda) ----
+        addPanel(200.f, 92.f, {115.f, 62.f});
+        addLabel("Tools", "goldFont.fnt", {115.f, 96.f}, .55f);
+        addBtn(mkSpr(Bot::autoOn ? "Stop Auto" : "Auto Macro", 120, "GJ_button_02.png", 26.f, .6f),
+               menu_selector(BotPopup::onAuto), {115.f, 70.f});
+        addBtn(mkSpr("Import file", 120, "GJ_button_01.png", 26.f, .6f),
+               menu_selector(BotPopup::onImport), {115.f, 36.f});
+
+        // ---- Panel Settings (derecha) ----
+        addPanel(195.f, 226.f, {328.f, 131.f});
+        addLabel("Settings", "goldFont.fnt", {328.f, 228.f}, .6f);
+        struct Row { char const* text; char const* key; };
+        Row rows[] = {
+            {"Auto Safe Mode", "auto-safe-mode"},
+            {"Cheat Indicator", "cheat-indicator"},
+            {"Watermark", "watermark"},
+            {"Click Sounds", "click-sounds"},
+        };
+        float y = 198.f;
+        for (auto& r : rows) {
+            addLabel(r.text, "bigFont.fnt", {244.f, y}, .33f, true);
+            auto t = addTog(menu_selector(BotPopup::onSetting), Bot::setB(r.key), {408.f, y}, .55f);
+            t->setUserObject("key", CCString::create(r.key));
+            y -= 32.f;
+        }
+        addBtn(mkSpr("More Settings", 130, "GJ_button_04.png", 26.f, .55f),
+               menu_selector(BotPopup::onMoreSettings), {328.f, 36.f});
+
+        // Estado actual abajo del panel de settings
         std::string mode = Bot::autoOn ? "Auto Macro" : Bot::recording ? "Recording" : Bot::playing ? "Playing" : "Idle";
         std::string nm = !Bot::macroName.empty() ? Bot::macroName : (Bot::macro.empty() ? "none" : "unsaved");
-        std::string st = "Macro: " + nm + "  |  " + std::to_string(Bot::macro.size()) + " inputs  |  " + mode;
-        auto panel = makePanel(W - 40.f, 26.f);
-        panel->setPosition({cx, H - 58.f});
-        m_mainLayer->addChild(panel);
-        auto stLbl = CCLabelBMFont::create(st.c_str(), "bigFont.fnt");
-        fitLabel(stLbl, W - 60.f, .4f);
-        stLbl->setPosition({cx, H - 58.f});
-        m_mainLayer->addChild(stLbl);
-
-        auto mk = [&](ButtonSprite* spr, SEL_MenuHandler hnd, CCPoint p) {
-            auto b = CCMenuItemSpriteExtra::create(spr, this, hnd);
-            b->setPosition(p); m_buttonMenu->addChild(b);
-        };
-        // fila 1
-        mk(mkSpr("Record", 80, "GJ_button_01.png"), menu_selector(BotPopup::onRecord), {cx - 100, H - 104});
-        mk(mkSpr("Save",   80, "GJ_button_01.png"), menu_selector(BotPopup::onSave),   {cx,       H - 104});
-        mk(mkSpr("Load",   80, "GJ_button_01.png"), menu_selector(BotPopup::onLoad),   {cx + 100, H - 104});
-        // fila 2
-        mk(mkSpr(Bot::autoOn ? "Stop Auto" : "Auto Macro", 110, "GJ_button_02.png"),
-            menu_selector(BotPopup::onAuto), {cx - 62, H - 148});
-        auto tog = CCMenuItemToggler::createWithStandardSprites(this, menu_selector(BotPopup::onPlay), .7f);
-        tog->toggle(Bot::playing);
-        tog->setPosition({cx + 44, H - 148});
-        m_buttonMenu->addChild(tog);
-        auto pl = CCLabelBMFont::create("Play macro", "bigFont.fnt");
-        pl->setScale(.4f); pl->setAnchorPoint({0, .5f});
-        pl->setPosition({cx + 64, H - 148});
-        m_mainLayer->addChild(pl);
-
-        // fila de iconos abajo: carpeta, ajustes, borrar
-        CCNode* folderSpr = nullptr;
-        if (auto ic = frameIcon("folderIcon_001.png", .7f))
-            folderSpr = CircleButtonSprite::create(ic, CircleBaseColor::Green, CircleBaseSize::Small);
-        else folderSpr = mkSpr("Folder", 70, "GJ_button_01.png", 26.f, .5f);
-        auto folderBtn = CCMenuItemSpriteExtra::create(folderSpr, this, menu_selector(BotPopup::onFolder));
-        folderBtn->setPosition({42.f, 34.f});
-        m_buttonMenu->addChild(folderBtn);
-
-        CCNode* gearSpr = frameIcon("GJ_optionsBtn02_001.png", .7f);
-        if (!gearSpr) gearSpr = mkSpr("Settings", 80, "GJ_button_04.png", 26.f, .5f);
-        auto gearBtn = CCMenuItemSpriteExtra::create(gearSpr, this, menu_selector(BotPopup::onSettings));
-        gearBtn->setPosition({92.f, 34.f});
-        m_buttonMenu->addChild(gearBtn);
-
-        CCNode* trashSpr = frameIcon("GJ_trashBtn_001.png", .75f);
-        if (!trashSpr) trashSpr = mkSpr("Delete", 70, "GJ_button_06.png", 26.f, .5f);
-        auto trashBtn = CCMenuItemSpriteExtra::create(trashSpr, this, menu_selector(BotPopup::onDelete));
-        trashBtn->setPosition({W - 42.f, 34.f});
-        m_buttonMenu->addChild(trashBtn);
+        std::string st = nm + " | " + mode;
+        auto stLbl = addLabel(st.c_str(), "bigFont.fnt", {328.f, 66.f}, .3f);
+        fitLabel(stLbl, 175.f, .3f);
         return true;
     }
-    void onRecord(CCObject*) {
+
+    void onRecordTog(CCObject* s) {
+        bool on = !static_cast<CCMenuItemToggler*>(s)->isToggled();
+        if (!on) {
+            Bot::recording = false;
+            Notification::create("Recording stopped", NotificationIcon::Info)->show();
+            return;
+        }
         auto pl = PlayLayer::get();
         if (!pl) return;
         Bot::autoOn = false;
@@ -776,11 +835,27 @@ protected:
         pl->resetLevel();
         Notification::create("Recording macro (practice mode)", NotificationIcon::Info)->show();
     }
+    void onPlay(CCObject* s) {
+        auto t = static_cast<CCMenuItemToggler*>(s);
+        bool on = !t->isToggled();
+        if (on && Bot::macro.empty()) {
+            t->toggle(true); // el juego lo voltea despues: queda apagado
+            FLAlertLayer::create("Macro Bot", "Record or load a macro first.", "OK")->show();
+            return;
+        }
+        Bot::playing = on;
+        if (on) { Bot::recording = false; Bot::autoOn = false; Bot::idx = 0; Bot::lastFrame = -1; }
+    }
+    void onSetting(CCObject* s) {
+        auto t = static_cast<CCMenuItemToggler*>(s);
+        auto key = static_cast<CCString*>(t->getUserObject("key"))->getCString();
+        Mod::get()->setSettingValue<bool>(key, !t->isToggled());
+    }
     void onSave(CCObject*) { SavePopup::create()->show(); }
     void onLoad(CCObject*) { MacroListPopup::create(false)->show(); }
     void onDelete(CCObject*) { MacroListPopup::create(true)->show(); }
-    void onFolder(CCObject*) { FolderPopup::create()->show(); }
-    void onSettings(CCObject*) { geode::openSettingsPopup(Mod::get()); }
+    void onImport(CCObject*) { pickMacroFile(); }
+    void onMoreSettings(CCObject*) { geode::openSettingsPopup(Mod::get()); }
     void onAuto(CCObject*) {
         if (!PlayLayer::get()) return;
         if (Bot::autoOn) {
@@ -798,16 +873,6 @@ protected:
                 self->onClose(nullptr);
                 Bot::startAuto();
             });
-    }
-    void onPlay(CCObject* s) {
-        bool on = !static_cast<CCMenuItemToggler*>(s)->isToggled();
-        if (on && Bot::macro.empty()) {
-            static_cast<CCMenuItemToggler*>(s)->toggle(false);
-            FLAlertLayer::create("Macro Bot", "Record or load a macro first.", "OK")->show();
-            return;
-        }
-        Bot::playing = on;
-        if (on) { Bot::recording = false; Bot::autoOn = false; Bot::idx = 0; Bot::lastFrame = -1; }
     }
 public:
     static BotPopup* create() {
