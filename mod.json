@@ -3,8 +3,47 @@
   "gd": { "win": "2.2091", "android": "2.2091", "mac": "2.2091", "ios": "2.2091" },
   "id": "gato.macro-bot",
   "name": "Macro Bot",
-  "version": "v1.0.0",
+  "version": "v1.1.0",
   "developer": "J00bpKidd",
-  "description": "Graba, guarda, carga y reproduce macros desde el menú de pausa (botón B).",
-  "tags": ["utility", "universal"]
+  "description": "Record, save, load and play macros from the pause menu (B button).",
+  "tags": ["utility", "universal"],
+  "settings": {
+    "auto-safe-mode": {
+      "type": "bool",
+      "name": "Auto Safe Mode",
+      "description": "Prevents progress, stars and completions from being saved while the bot is recording, playing or running Auto Macro.",
+      "default": true
+    },
+    "theme": {
+      "type": "string",
+      "name": "UI Theme",
+      "description": "Color style of the Macro Bot menus.",
+      "default": "Default",
+      "one-of": ["Default", "Dark", "Blue", "Purple", "Red", "Green", "Custom"]
+    },
+    "custom-color": {
+      "type": "color",
+      "name": "Custom Color",
+      "description": "Menu color used when the theme is set to Custom.",
+      "default": "#3A3A55"
+    },
+    "cheat-indicator": {
+      "type": "bool",
+      "name": "Cheat Indicator",
+      "description": "Shows a tiny red dot in the corner of the level while the bot is active.",
+      "default": true
+    },
+    "watermark": {
+      "type": "bool",
+      "name": "Watermark",
+      "description": "Shows a transparent GatoBot watermark in the center of the level while the bot is active.",
+      "default": true
+    },
+    "click-sounds": {
+      "type": "bool",
+      "name": "Click Sounds",
+      "description": "Plays a click sound for each input while a macro is playing.",
+      "default": false
+    }
+  }
 }
