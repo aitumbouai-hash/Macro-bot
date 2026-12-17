@@ -141,9 +141,7 @@ namespace Bot {
     inline size_t idx = 0;
     inline bool completedWithBot = false;
     inline bool forcedTest = false;
-    inline int playDeaths = 0;           // muertes seguidas mientras se reproduce una macro
     inline std::string importError;
-    constexpr int MAX_PLAY_DEATHS = 8;
 
     // Hacks
     inline bool noclip = false;
@@ -159,20 +157,19 @@ namespace Bot {
     inline size_t planIdx = 0;
     inline int planStart = -100000;
     inline int autoDeaths = 0;
-    inline std::vector<Action> prefix; // parte segura que se repite despues de morir
+    inline std::vector<Action> prefix;
     inline size_t prefixIdx = 0;
     inline int replayUntil = 0;
     constexpr int BASE_HORIZON = 150;
     constexpr int MAX_HORIZON = 420;
     constexpr int MAX_AUTO_DEATHS = 8;
-    constexpr int PLAN_BUDGET_MS = 45; // maximo de tiempo pensando por cada plan
+    constexpr int PLAN_BUDGET_MS = 45;
     constexpr int BASE_TPS = 240;
 
     inline double speedValue() {
         return std::clamp(Mod::get()->getSettingValue<double>("speed-value"), 0.05, 2.0);
     }
     inline bool speedActive() { return speedOn && std::abs(speedValue() - 1.0) > 0.001; }
-    // El speedhack ahora multiplica el dt en PlayLayer::update. Esto solo deja el reloj de cocos en 1.
     inline void resetTimeScale() {
         auto sch = CCDirector::get()->getScheduler();
         if (sch && std::abs(sch->getTimeScale() - 1.f) > 0.0001f) sch->setTimeScale(1.f);
@@ -187,7 +184,6 @@ namespace Bot {
     inline int horizon() { return std::min(MAX_HORIZON, BASE_HORIZON + autoDeaths * 60); }
     inline int replanEvery() { return std::max(40, horizon() / 2); }
 
-    // Mensaje final: se puede cambiar, pero nunca queda vacio
     inline std::string endMessage() {
         std::string m = Mod::get()->getSettingValue<std::string>("end-message");
         size_t a = m.find_first_not_of(" \t");
@@ -214,6 +210,11 @@ namespace Bot {
         std::error_code ec; fs::create_directories(d, ec);
         return d;
     }
+    inline fs::path exportDir() {
+        auto d = fs::path(Mod::get()->getSaveDir().string()) / "exports";
+        std::error_code ec; fs::create_directories(d, ec);
+        return d;
+    }
     inline fs::path xdDir() {
         return fs::path(Mod::get()->getSaveDir().string()).parent_path() / "zilko.xdbot" / "macros";
     }
@@ -221,7 +222,6 @@ namespace Bot {
         std::error_code ec;
         return fs::is_directory(xdDir(), ec);
     }
-    // Deja letras, numeros, espacios, _ y -. Los bytes UTF-8 (acentos, ñ) tambien pasan.
     inline std::string clean(std::string n) {
         std::string o;
         for (char c : n) {
@@ -259,15 +259,37 @@ namespace Bot {
         std::sort(m.begin(), m.end(), [](auto& x, auto& y){ return x.frame < y.frame; });
         return !m.empty();
     }
+    inline bool hasCoords(std::vector<Action> const& m) {
+        for (auto const& a : m) {
+            if (a.fix) return true;
+        }
+        return false;
+    }
+    inline void applyLoadedMacro(std::vector<Action> m, std::string const& name) {
+        macro = std::move(m);
+        idx = 0;
+        lastFrame = -1;
+        macroName = name;
+    }
+    inline bool writeMacroFile(fs::path const& outPath, std::vector<Action> const& list, bool keepCoords) {
+        std::ofstream f(outPath);
+        if (!f) return false;
+        f << std::setprecision(9);
+        for (auto const& a : list) {
+            if (keepCoords) {
+                f << a.frame << ' ' << a.button << ' ' << (a.down ? 1 : 0) << ' ' << (a.p1 ? 1 : 0) << ' '
+                  << a.x << ' ' << a.y << ' ' << a.rot << ' ' << a.yv << ' ' << (a.fix ? 1 : 0) << '\n';
+            } else {
+                f << a.frame << ' ' << a.button << ' ' << (a.down ? 1 : 0) << ' ' << (a.p1 ? 1 : 0) << ' '
+                  << 0.f << ' ' << 0.f << ' ' << 0.f << ' ' << 0.f << ' ' << 0 << '\n';
+            }
+        }
+        return static_cast<bool>(f);
+    }
     inline bool saveOwn(std::string const& name) {
         auto n = clean(name);
         if (n.empty()) return false;
-        std::ofstream f(dir() / (n + ".macro"));
-        if (!f) return false;
-        f << std::setprecision(9);
-        for (auto& a : macro)
-            f << a.frame << ' ' << a.button << ' ' << (a.down ? 1 : 0) << ' ' << (a.p1 ? 1 : 0) << ' '
-              << a.x << ' ' << a.y << ' ' << a.rot << ' ' << a.yv << ' ' << (a.fix ? 1 : 0) << '\n';
+        if (!writeMacroFile(dir() / (n + ".macro"), macro, true)) return false;
         macroName = n;
         return true;
     }
@@ -300,7 +322,7 @@ namespace Bot {
         if (!f) return false;
         std::vector<Action> m;
         readMacroStream(f, m);
-        macro = std::move(m); idx = 0; lastFrame = -1; macroName = name; playDeaths = 0;
+        applyLoadedMacro(std::move(m), name);
         return true;
     }
     inline std::vector<std::string> list() {
@@ -330,8 +352,7 @@ namespace Bot {
         out = obj.compare(p, 4, "true") == 0;
         return true;
     }
-    // Importa .gdr.json de xdBot. TPS automatico: convierte los frames si el framerate no es 240.
-    inline bool importXd(fs::path const& path, std::string& outName) {
+    inline bool parseXdJson(fs::path const& path, std::vector<Action>& outMacro, std::string& outName) {
         std::ifstream f(path);
         if (!f) return false;
         std::stringstream ss; ss << f.rdbuf();
@@ -362,13 +383,13 @@ namespace Bot {
         if (m.empty()) return false;
         std::sort(m.begin(), m.end(), [](auto& x, auto& y){ return x.frame < y.frame; });
         auto fn = path.filename().string();
-        outName = clean(fn.size() > 9 ? fn.substr(0, fn.size() - 9) : fn);
+        if (fn.size() > 9 && fn.substr(fn.size() - 9) == ".gdr.json") fn = fn.substr(0, fn.size() - 9);
+        outName = clean(fn);
         if (outName.empty()) outName = "imported";
-        macro = std::move(m); idx = 0; lastFrame = -1; macroName = outName; playDeaths = 0;
+        outMacro = std::move(m);
         return true;
     }
-    // Importa un .gdr BINARIO de xdBot (GDR1 = MessagePack)
-    inline bool importGdr(fs::path const& path, std::string& outName) {
+    inline bool parseGdrBinary(fs::path const& path, std::vector<Action>& outMacro, std::string& outName) {
         std::ifstream f(path, std::ios::binary);
         if (!f) return false;
         std::vector<unsigned char> buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -406,12 +427,11 @@ namespace Bot {
         std::sort(m.begin(), m.end(), [](auto& x, auto& y){ return x.frame < y.frame; });
         outName = clean(path.stem().string());
         if (outName.empty()) outName = "imported";
-        macro = std::move(m); idx = 0; lastFrame = -1; macroName = outName; playDeaths = 0;
+        outMacro = std::move(m);
         return true;
     }
 
     // ---- Auto Macro ----
-    // Deja el boton igual que antes de simular (solo si hace falta, para no meter un click extra)
     inline void syncHold(PlayLayer* pl, bool wantDown) {
         bool held = false;
         if (pl->m_player1) {
@@ -420,7 +440,6 @@ namespace Bot {
         }
         if (held != wantDown) pl->handleButton(wantDown, 1, true);
     }
-    // Simula `evs` durante `hor` frames y devuelve cuantos frames sobrevivio
     inline int simulate(PlayLayer* pl, std::vector<Ev> const& evs, bool startDown, int hor) {
         int start = frameOf(pl);
         auto cp = pl->createCheckpoint();
@@ -449,11 +468,10 @@ namespace Bot {
         simulating = false;
         return survived;
     }
-    // Patrones de click que prueba el bot, de simple a complejo
     inline std::vector<std::vector<Ev>> makeCandidates(bool cur) {
         static const int HOLDS[3][5] = {{3, 6, 10, 18, 35}, {4, 8, 14, 24, 45}, {2, 5, 12, 22, 50}};
         static const int GAPS[6] = {0, 3, 8, 15, 25, 40};
-        int variant = autoDeaths % 3; // cada reintento prueba duraciones distintas
+        int variant = autoDeaths % 3;
         std::vector<std::vector<Ev>> c;
         c.push_back({});
         for (int g : GAPS)
@@ -472,7 +490,7 @@ namespace Bot {
             if (c > 0) {
                 auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - t0).count();
-                if (ms > PLAN_BUDGET_MS) break; // no congelar el juego
+                if (ms > PLAN_BUDGET_MS) break;
             }
             int len = simulate(pl, cands[c], cur, hor);
             if (len > bestLen) { bestLen = len; best = c; }
@@ -499,11 +517,9 @@ namespace Bot {
         pl->resetLevel();
         Notification::create("Auto Macro started. Do not touch the screen.", NotificationIcon::Info)->show();
     }
-    // Se llama cada vez que el nivel se reinicia con Auto Macro activo
     inline void onAutoReset() {
         curDown = false; plan.clear(); planIdx = 0; planStart = -100000; prefixIdx = 0;
     }
-    // Murio de verdad: vuelve unos frames atras y reintenta con busqueda mas profunda
     inline void onAutoDeath(PlayLayer* pl) {
         autoDeaths++;
         if (autoDeaths > MAX_AUTO_DEATHS) {
@@ -519,10 +535,8 @@ namespace Bot {
         auto msg = fmt::format("Auto Macro retry {}/{}", autoDeaths, MAX_AUTO_DEATHS);
         Notification::create(msg, NotificationIcon::Info)->show();
     }
-    // Un paso de Auto Macro, justo antes de que el juego avance
     inline void autoStep(PlayLayer* pl) {
         int f = frameOf(pl);
-        // 1) repetir la parte segura grabada antes de la muerte
         while (prefixIdx < prefix.size() && prefix[prefixIdx].frame <= f) {
             auto a = prefix[prefixIdx++];
             if (a.button == 1 && a.p1) curDown = a.down;
@@ -530,7 +544,6 @@ namespace Bot {
             if (a.down) clickSound();
         }
         if (f < replayUntil) return;
-        // 2) planear y ejecutar clicks
         if (f < planStart || f >= planStart + replanEvery())
             replan(pl);
         while (planIdx < plan.size() && planStart + plan[planIdx].off <= f) {
@@ -552,7 +565,6 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
                 Action a{static_cast<int>(m_gameState.m_currentProgress), button, down, p1};
                 auto pl = p1 ? m_player1 : m_player2;
                 if (pl) {
-                    // estado del jugador en este input (para Input Fixes al reproducir)
                     a.x = pl->getPositionX();
                     a.y = pl->getPositionY();
                     a.rot = pl->getRotation();
@@ -588,7 +600,6 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
                 while (Bot::idx < Bot::macro.size() && Bot::macro[Bot::idx].frame <= f) {
                     auto& a = Bot::macro[Bot::idx++];
                     if (fixes && a.fix) {
-                        // Input Fixes: devuelve al jugador al estado grabado justo antes del input
                         auto pl = a.p1 ? m_player1 : m_player2;
                         if (pl) {
                             pl->setPosition({a.x, a.y});
@@ -607,7 +618,6 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
     }
 };
 
-// Reloj blanco con marcas y manecillas negras, dibujado a mano
 static CCNode* makeClockIcon() {
     const float R = 15.f;
     auto box = CCNode::create();
@@ -617,8 +627,8 @@ static CCNode* makeClockIcon() {
     ccColor4F white = {1.f, 1.f, 1.f, 1.f};
     ccColor4F black = {0.f, 0.f, 0.f, 1.f};
     CCPoint c = {R, R};
-    d->drawDot(c, R, black);           // borde negro
-    d->drawDot(c, R - 1.6f, white);    // cara blanca
+    d->drawDot(c, R, black);
+    d->drawDot(c, R - 1.6f, white);
     for (int i = 0; i < 12; i++) {
         float a = i * 3.14159265f / 6.f;
         bool big = i % 3 == 0;
@@ -626,8 +636,8 @@ static CCNode* makeClockIcon() {
         d->drawSegment({R + std::sin(a) * r1, R + std::cos(a) * r1},
                        {R + std::sin(a) * r2, R + std::cos(a) * r2}, big ? .8f : .5f, black);
     }
-    d->drawSegment(c, {R, R + 8.f}, .8f, black);             // minutero
-    d->drawSegment(c, {R + 5.f, R + 1.f}, .9f, black);       // horario
+    d->drawSegment(c, {R, R + 8.f}, .8f, black);
+    d->drawSegment(c, {R + 5.f, R + 1.f}, .9f, black);
     d->drawDot(c, 1.4f, black);
     box->addChild(d);
     return box;
@@ -636,7 +646,6 @@ static CCNode* makeClockIcon() {
 class $modify(BotPlayLayer, PlayLayer) {
     struct Fields { bool quitting = false; };
 
-    // Boton de reloj (arriba a la derecha): activa/desactiva el speedhack
     void ensureClock() {
         if (!m_uiLayer) return;
         auto menu = m_uiLayer->getChildByID("bot-clock-menu"_spr);
@@ -663,7 +672,6 @@ class $modify(BotPlayLayer, PlayLayer) {
         Notification::create(msg, NotificationIcon::Info, .8f)->show();
     }
 
-    // Punto rojo y marca de agua: se crean y actualizan en cada frame
     void postUpdate(float dt) {
         PlayLayer::postUpdate(dt);
         if (Bot::simulating) return;
@@ -681,7 +689,7 @@ class $modify(BotPlayLayer, PlayLayer) {
             } else {
                 dot = CCLayerColor::create({255, 0, 0, 255}, 5.f, 5.f);
             }
-            dot->setPosition({10.f, 10.f}); // esquina de abajo a la izquierda
+            dot->setPosition({10.f, 10.f});
             dot->setID("cheat-dot"_spr);
             this->addChild(dot, 1000);
         }
@@ -703,7 +711,6 @@ class $modify(BotPlayLayer, PlayLayer) {
     void update(float dt) {
         if (Bot::autoOn && !Bot::simulating && m_player1 && !m_player1->m_isDead)
             Bot::autoStep(this);
-        // Speedhack: se multiplica el tiempo de cada frame (el simulador del Auto Macro no se toca)
         float d = dt;
         if (!Bot::simulating && Bot::speedActive())
             d = dt * static_cast<float>(Bot::speedValue());
@@ -711,25 +718,13 @@ class $modify(BotPlayLayer, PlayLayer) {
     }
     void destroyPlayer(PlayerObject* player, GameObject* object) {
         if (Bot::simulating) { Bot::simDied = true; return; }
-        // Noclip: ignora todo menos el anti-cheat spike del juego
         if (Bot::noclip && object != m_anticheatSpike) return;
         if (Bot::autoOn && player && !player->m_isDead) Bot::onAutoDeath(this);
-        // Si la macro se desincroniza, no morir 100 veces: se detiene sola
-        if (Bot::playing && !Bot::autoOn && player && !player->m_isDead) {
-            Bot::playDeaths++;
-            if (Bot::playDeaths >= Bot::MAX_PLAY_DEATHS) {
-                Bot::playing = false;
-                Bot::playDeaths = 0;
-                Notification::create("Playback stopped: the macro is out of sync (too many deaths).",
-                                     NotificationIcon::Error)->show();
-            }
-        }
         PlayLayer::destroyPlayer(player, object);
     }
     void levelComplete() {
         if (Bot::simulating) { Bot::simDone = true; return; }
         bool used = Bot::botActive();
-        Bot::playDeaths = 0;
         if (Bot::autoOn) Bot::stopAuto("Auto Macro finished the level!", true);
         else if (Bot::recording) {
             Bot::recording = false;
@@ -737,7 +732,7 @@ class $modify(BotPlayLayer, PlayLayer) {
         }
         Bot::completedWithBot = used;
         if (used && Bot::setB("auto-safe-mode") && !m_isTestMode) {
-            m_isTestMode = true; // en modo de prueba no se guarda nada
+            m_isTestMode = true;
             Bot::forcedTest = true;
         }
         PlayLayer::levelComplete();
@@ -750,12 +745,10 @@ class $modify(BotPlayLayer, PlayLayer) {
     }
     void onQuit() {
         m_fields->quitting = true;
-        // esconde el reloj al instante
         if (m_uiLayer) {
             if (auto m = m_uiLayer->getChildByID("bot-clock-menu"_spr)) m->setVisible(false);
         }
         if (Bot::forcedTest) { m_isTestMode = false; Bot::forcedTest = false; }
-        // Al salir se detiene la grabacion, pero los inputs se quedan para Save / Play
         if (Bot::recording && !Bot::autoOn && !Bot::macro.empty()) {
             Notification::create("Recording stopped. Your inputs are kept: open Macro Bot in any level to Save or Play.",
                                  NotificationIcon::Info)->show();
@@ -764,8 +757,6 @@ class $modify(BotPlayLayer, PlayLayer) {
         Bot::autoOn = false;
         Bot::lastFrame = -1;
         Bot::speedOn = false;
-        Bot::playDeaths = 0;
-        // Play se queda activado a proposito (v1.4.0)
         Bot::resetTimeScale();
         PlayLayer::onQuit();
     }
@@ -805,7 +796,6 @@ class $modify(BotEnd, EndLevelLayer) {
             for (auto child : CCArrayExt<CCNode*>(m_mainLayer->getChildren())) {
                 auto l = typeinfo_cast<CCLabelBMFont*>(child);
                 if (!l || std::string(l->getFntFile()) != "bigFont.fnt") continue;
-                // El mensaje no lleva numeros ni ':' (las estadisticas si). Se elige el mas alto.
                 std::string s = l->getString();
                 if (s.find(':') != std::string::npos) continue;
                 if (std::any_of(s.begin(), s.end(), [](unsigned char c){ return std::isdigit(c) != 0; })) continue;
@@ -841,47 +831,45 @@ static CCNode* frameIcon(char const* frame, float scale) {
     return nullptr;
 }
 
-// Importa un archivo .macro, .gdr (binario de xdBot) o .gdr.json y lo deja cargado
-static bool importAny(fs::path const& path, std::string& outName) {
+enum class ParseStatus { Ok, UnsupportedFormat, Invalid };
+
+static ParseStatus parseAnyMacro(fs::path const& path, std::vector<Action>& outMacro, std::string& outName) {
     Bot::importError.clear();
     auto ext = path.extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return (char)std::tolower(c); });
     if (ext == ".macro") {
         std::ifstream f(path);
-        if (!f) return false;
+        if (!f) return ParseStatus::Invalid;
         std::vector<Action> m;
-        if (!Bot::readMacroStream(f, m)) return false;
+        if (!Bot::readMacroStream(f, m)) return ParseStatus::Invalid;
         outName = Bot::clean(path.stem().string());
         if (outName.empty()) outName = "imported";
-        Bot::macro = std::move(m); Bot::idx = 0; Bot::lastFrame = -1; Bot::macroName = outName; Bot::playDeaths = 0;
-        return true;
+        outMacro = std::move(m);
+        return ParseStatus::Ok;
     }
     if (ext == ".gdr") {
-        return Bot::importGdr(path, outName);
+        return Bot::parseGdrBinary(path, outMacro, outName) ? ParseStatus::Ok : ParseStatus::Invalid;
     }
     if (ext == ".gdr2") {
         Bot::importError = "This is the newer GDR2 format, which is not supported yet.";
-        return false;
+        return ParseStatus::UnsupportedFormat;
     }
     if (ext == ".json") {
-        std::string tmp;
-        if (!Bot::importXd(path, tmp)) return false;
-        auto base = path.filename().string();
-        if (base.size() > 9 && base.substr(base.size() - 9) == ".gdr.json") base = base.substr(0, base.size() - 9);
-        else base = path.stem().string();
-        outName = Bot::clean(base);
-        if (outName.empty()) outName = "imported";
-        Bot::macroName = outName;
-        return true;
+        return Bot::parseXdJson(path, outMacro, outName) ? ParseStatus::Ok : ParseStatus::Invalid;
     }
-    return false;
+    return ParseStatus::Invalid;
 }
 
-// Abre el selector de archivos del sistema (API de Geode 6: async + Future)
+static void finalizeImportedMacro(std::vector<Action> m, std::string const& name) {
+    Bot::applyLoadedMacro(std::move(m), name);
+    Bot::saveOwn(name);
+    FLAlertLayer::create("Macro Bot",
+        ("Macro \"" + name + "\" loaded. Now enable Play.").c_str(), "OK")->show();
+}
+
 static void pickMacroFile() {
     geode::utils::file::FilePickOptions opts;
 #ifndef GEODE_IS_ANDROID
-    // En Android el filtro por extension puede esconder los archivos, asi que ahi no se usa
     opts.filters.push_back(geode::utils::file::FilePickOptions::Filter {
         .description = "Macro files",
         .files = { "*.macro", "*.gdr", "*.json" },
@@ -895,22 +883,80 @@ static void pickMacroFile() {
                 return;
             }
             auto picked = std::move(result).unwrap();
-            if (!picked.has_value()) return; // cancelado
+            if (!picked.has_value()) return;
             fs::path path = fs::path(picked->string());
+            std::vector<Action> parsed;
             std::string name;
-            if (importAny(path, name)) {
-                Bot::saveOwn(name);
-                FLAlertLayer::create("Macro Bot",
-                    ("Macro \"" + name + "\" loaded. Now enable Play.").c_str(), "OK")->show();
+            ParseStatus st = parseAnyMacro(path, parsed, name);
+            if (st == ParseStatus::Ok) {
+                if (!Bot::hasCoords(parsed)) {
+                    auto sharedMacro = std::make_shared<std::vector<Action>>(std::move(parsed));
+                    geode::createQuickPopup(
+                        "Macro Bot",
+                        "It looks like the file you imported only contains inputs and does not have coordinates that our macro uses. This could mean lower accuracy, which may cause deaths in some parts. Do you want to continue?",
+                        "Cancel",
+                        "Continue",
+                        [sharedMacro, name](auto*, bool btn2) {
+                            if (!btn2) return;
+                            finalizeImportedMacro(std::move(*sharedMacro), name);
+                        }
+                    );
+                } else {
+                    finalizeImportedMacro(std::move(parsed), name);
+                }
+            } else if (st == ParseStatus::UnsupportedFormat) {
+                FLAlertLayer::create("Macro Bot", Bot::importError.c_str(), "OK")->show();
             } else {
-                std::string msg = Bot::importError.empty() ? "That file is not a valid macro." : Bot::importError;
-                FLAlertLayer::create("Macro Bot", msg.c_str(), "OK")->show();
+                FLAlertLayer::create("Macro Bot", "That file is not a valid macro.", "OK")->show();
             }
         }
     );
 }
 
-// Base de todos los menus: aplica el tema elegido en los ajustes
+// Genera el archivo exportado (con o sin coordenadas) y abre el selector apuntando al archivo/carpeta
+static void exportMacroAndOpenPicker(std::string const& macroName, bool keepCoords) {
+    std::ifstream in(Bot::dir() / (macroName + ".macro"));
+    if (!in) {
+        FLAlertLayer::create("Macro Bot", "Could not read the selected macro.", "OK")->show();
+        return;
+    }
+    std::vector<Action> list;
+    if (!Bot::readMacroStream(in, list)) {
+        FLAlertLayer::create("Macro Bot", "The selected macro is empty or invalid.", "OK")->show();
+        return;
+    }
+    std::string suffix = keepCoords ? "_coords.macro" : "_inputs.macro";
+    fs::path outPath = Bot::exportDir() / (Bot::clean(macroName) + suffix);
+    if (!Bot::writeMacroFile(outPath, list, keepCoords)) {
+        FLAlertLayer::create("Macro Bot", "Could not create the exported file.", "OK")->show();
+        return;
+    }
+
+    geode::utils::file::FilePickOptions opts;
+    opts.defaultPath = outPath;
+#ifndef GEODE_IS_ANDROID
+    opts.filters.push_back(geode::utils::file::FilePickOptions::Filter {
+        .description = "Macro files",
+        .files = { "*.macro" },
+    });
+#endif
+    geode::async::spawn(
+        geode::utils::file::pick(geode::utils::file::PickMode::OpenFile, std::move(opts)),
+        [outPath, keepCoords](geode::utils::file::PickResult result) {
+            if (!result.isOk()) {
+                FLAlertLayer::create("Macro Bot",
+                    ("Exported to:\n" + outPath.string()).c_str(), "OK")->show();
+                return;
+            }
+            auto picked = std::move(result).unwrap();
+            if (!picked.has_value()) return;
+            Notification::create(
+                keepCoords ? "Coords macro ready to share" : "Inputs-only macro ready to share",
+                NotificationIcon::Success)->show();
+        }
+    );
+}
+
 class BotBase : public Popup {
 protected:
     bool initBase(float w, float h, char const* title) {
@@ -1032,6 +1078,30 @@ protected:
     void onNext(CCObject*) { m_page++; rebuild(); }
 };
 
+class ExportSelectPopup : public ListPopup {
+    bool m_keepCoords = true;
+protected:
+    bool init(bool keepCoords) {
+        m_keepCoords = keepCoords;
+        for (auto& n : Bot::list()) m_items.push_back({n, n});
+        return initList(
+            keepCoords ? "Export Coords" : "Export Inputs",
+            keepCoords ? "Select a macro to export with coordinates" : "Select a macro to export inputs only",
+            "No saved macros",
+            keepCoords ? "GJ_button_01.png" : "GJ_button_02.png"
+        );
+    }
+    void onItem(std::string const& name) override {
+        exportMacroAndOpenPicker(name, m_keepCoords);
+    }
+public:
+    static ExportSelectPopup* create(bool keepCoords) {
+        auto r = new ExportSelectPopup();
+        if (r->init(keepCoords)) { r->autorelease(); return r; }
+        delete r; return nullptr;
+    }
+};
+
 class SavePopup : public BotBase {
     TextInput* m_input = nullptr;
 protected:
@@ -1055,7 +1125,6 @@ protected:
         if (Bot::macro.empty()) { FLAlertLayer::create("Macro Bot", "Nothing recorded yet.", "OK")->show(); return; }
         std::string name = std::string(m_input->getString());
         if (Bot::saveOwn(name)) {
-            // Al guardar, se detiene la grabacion
             if (!Bot::autoOn) Bot::recording = false;
             bool xd = Bot::exportXd(name);
             Notification::create(xd ? "Macro saved, recording stopped (also in xdBot)" : "Macro saved, recording stopped",
@@ -1110,7 +1179,6 @@ public:
     }
 };
 
-// Menu principal al estilo xdBot. El panel derecho tiene 2 paginas: Hacks y Settings.
 class BotPopup : public BotBase {
 protected:
     std::vector<CCNode*> m_pg[2];
@@ -1176,8 +1244,7 @@ protected:
         const float W = 440.f, H = 262.f;
         if (!initBase(W, H, "Macro Bot")) return false;
 
-        // ---- Panel Macro (arriba izquierda) ----
-        addPanel(200.f, 120.f, {115.f, 166.f});
+        addPanel(200.f, 110.f, {115.f, 171.f});
         addLabel("Macro", "goldFont.fnt", {115.f, 213.f}, .55f);
         std::string act = "Actions: " + std::to_string(Bot::macro.size());
         addLabel(act.c_str(), "bigFont.fnt", {26.f, 213.f}, .27f, true);
@@ -1185,33 +1252,33 @@ protected:
         if (!infoSpr) infoSpr = mkSpr("?", 22, "GJ_button_04.png", 18.f, .5f);
         addBtn(infoSpr, menu_selector(BotPopup::onInfo), {200.f, 213.f});
 
-        addTog(menu_selector(BotPopup::onRecordTog), Bot::recording, {72.f, 180.f}, .9f);
-        addTog(menu_selector(BotPopup::onPlay), Bot::playing, {158.f, 180.f}, .9f);
-        addLabel("Record", "bigFont.fnt", {72.f, 154.f}, .3f);
-        addLabel("Play", "bigFont.fnt", {158.f, 154.f}, .3f);
+        addTog(menu_selector(BotPopup::onRecordTog), Bot::recording, {72.f, 183.f}, .85f);
+        addTog(menu_selector(BotPopup::onPlay), Bot::playing, {158.f, 183.f}, .85f);
+        addLabel("Record", "bigFont.fnt", {72.f, 159.f}, .29f);
+        addLabel("Play", "bigFont.fnt", {158.f, 159.f}, .29f);
 
-        addBtn(mkSpr("Save",   46, "GJ_button_01.png", 18.f, .5f), menu_selector(BotPopup::onSave),   {55.f, 123.f});
-        addBtn(mkSpr("Load",   46, "GJ_button_01.png", 18.f, .5f), menu_selector(BotPopup::onLoad),   {115.f, 123.f});
-        addBtn(mkSpr("Delete", 46, "GJ_button_06.png", 18.f, .5f), menu_selector(BotPopup::onDelete), {175.f, 123.f});
+        addBtn(mkSpr("Save",   46, "GJ_button_01.png", 17.f, .48f), menu_selector(BotPopup::onSave),   {55.f, 132.f});
+        addBtn(mkSpr("Load",   46, "GJ_button_01.png", 17.f, .48f), menu_selector(BotPopup::onLoad),   {115.f, 132.f});
+        addBtn(mkSpr("Delete", 46, "GJ_button_06.png", 17.f, .48f), menu_selector(BotPopup::onDelete), {175.f, 132.f});
 
-        // ---- Panel Tools (abajo izquierda) ----
-        addPanel(200.f, 80.f, {115.f, 58.f});
-        addLabel("Tools", "goldFont.fnt", {115.f, 88.f}, .5f);
-        addBtn(mkSpr(Bot::autoOn ? "Stop Auto" : "Auto Macro", 100, "GJ_button_02.png", 18.f, .5f),
-               menu_selector(BotPopup::onAuto), {115.f, 62.f});
-        addBtn(mkSpr("Import file", 100, "GJ_button_01.png", 18.f, .5f),
-               menu_selector(BotPopup::onImport), {115.f, 34.f});
+        addPanel(200.f, 96.f, {115.f, 62.f});
+        addLabel("Tools", "goldFont.fnt", {115.f, 99.f}, .48f);
+        addBtn(mkSpr(Bot::autoOn ? "Stop Auto" : "Auto Macro", 90, "GJ_button_02.png", 16.f, .46f),
+               menu_selector(BotPopup::onAuto), {68.f, 76.f});
+        addBtn(mkSpr("Import file", 90, "GJ_button_01.png", 16.f, .46f),
+               menu_selector(BotPopup::onImport), {162.f, 76.f});
+        addBtn(mkSpr("Export Coords", 90, "GJ_button_01.png", 16.f, .45f),
+               menu_selector(BotPopup::onExportCoords), {68.f, 44.f});
+        addBtn(mkSpr("Export Inputs", 90, "GJ_button_02.png", 16.f, .45f),
+               menu_selector(BotPopup::onExportInputs), {162.f, 44.f});
 
-        // ---- Panel derecho: paginas ----
         addPanel(195.f, 208.f, {328.f, 122.f});
         m_dots = CCDrawNode::create();
         m_dots->setPosition({328.f, 198.f});
         m_mainLayer->addChild(m_dots);
-        // flechas a los lados, a media altura (como xdBot)
         addBtn(arrowSpr(false), menu_selector(BotPopup::onPageFlip), {222.f, 122.f});
         addBtn(arrowSpr(true),  menu_selector(BotPopup::onPageFlip), {434.f, 122.f});
 
-        // -- Pagina 0: Hacks --
         addLabel("Hacks", "goldFont.fnt", {328.f, 212.f}, .6f, false, 0);
 
         addLabel("Speedhack", "bigFont.fnt", {240.f, 172.f}, .32f, true, 0);
@@ -1232,7 +1299,6 @@ protected:
         fitLabel(tip, 175.f, .26f);
         tip->setOpacity(170);
 
-        // -- Pagina 1: Settings --
         addLabel("Settings", "goldFont.fnt", {328.f, 212.f}, .6f, false, 1);
         struct Row { char const* text; char const* key; };
         Row rows[] = {
@@ -1251,7 +1317,6 @@ protected:
         addBtn(mkSpr("More Settings", 100, "GJ_button_04.png", 18.f, .5f),
                menu_selector(BotPopup::onMoreSettings), {328.f, 52.f}, 1);
 
-        // Estado actual (se ve en las dos paginas)
         std::string mode = Bot::autoOn ? "Auto Macro" : Bot::recording ? "Recording" : Bot::playing ? "Playing" : "Idle";
         std::string nm = !Bot::macroName.empty() ? Bot::macroName : (Bot::macro.empty() ? "none" : "unsaved");
         std::string st = nm + " | " + mode;
@@ -1268,6 +1333,7 @@ protected:
             "<cg>Play</c>: replays the loaded macro.\n"
             "<cg>Save / Load / Delete</c>: manage your macros.\n"
             "<cg>Import file</c>: .macro, .gdr (xdBot) and .gdr.json.\n"
+            "<cg>Export Coords / Inputs</c>: export a macro with or without coordinates.\n"
             "Leaving a level stops the recording but keeps your inputs.",
             "OK")->show();
     }
@@ -1306,12 +1372,12 @@ protected:
         auto t = static_cast<CCMenuItemToggler*>(s);
         bool on = !t->isToggled();
         if (on && Bot::macro.empty()) {
-            t->toggle(true); // el juego lo voltea despues: queda apagado
+            t->toggle(true);
             FLAlertLayer::create("Macro Bot", "Record or load a macro first.", "OK")->show();
             return;
         }
         Bot::playing = on;
-        if (on) { Bot::recording = false; Bot::autoOn = false; Bot::idx = 0; Bot::lastFrame = -1; Bot::playDeaths = 0; }
+        if (on) { Bot::recording = false; Bot::autoOn = false; Bot::idx = 0; Bot::lastFrame = -1; }
     }
     void onSetting(CCObject* s) {
         auto t = static_cast<CCMenuItemToggler*>(s);
@@ -1322,6 +1388,8 @@ protected:
     void onLoad(CCObject*) { MacroListPopup::create(false)->show(); }
     void onDelete(CCObject*) { MacroListPopup::create(true)->show(); }
     void onImport(CCObject*) { pickMacroFile(); }
+    void onExportCoords(CCObject*) { ExportSelectPopup::create(true)->show(); }
+    void onExportInputs(CCObject*) { ExportSelectPopup::create(false)->show(); }
     void onMoreSettings(CCObject*) { geode::openSettingsPopup(Mod::get()); }
     void onAuto(CCObject*) {
         if (!PlayLayer::get()) return;
