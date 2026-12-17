@@ -59,6 +59,12 @@ namespace Bot {
         return std::clamp(Mod::get()->getSettingValue<double>("speed-value"), 0.05, 2.0);
     }
     inline bool speedActive() { return speedOn && std::abs(speedValue() - 1.0) > 0.001; }
+    // Speedhack: usa el reloj interno de cocos. Solo se aplica jugando (no en pausa ni en menus).
+    inline void applyTimeScale(bool gameplay) {
+        float ts = (gameplay && speedActive()) ? static_cast<float>(speedValue()) : 1.f;
+        auto sch = CCDirector::get()->getScheduler();
+        if (sch && std::abs(sch->getTimeScale() - ts) > 0.0001f) sch->setTimeScale(ts);
+    }
     inline bool botActive() { return recording || playing || autoOn || noclip || speedActive(); }
     inline bool setB(char const* key) { return Mod::get()->getSettingValue<bool>(key); }
     inline void clickSound() {
@@ -408,39 +414,40 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
     }
 };
 
-// Icono de reloj dibujado a mano (no depende de ningun sprite del juego)
+// Reloj blanco con marcas y manecillas negras, dibujado a mano
 static CCNode* makeClockIcon() {
+    const float R = 15.f;
     auto box = CCNode::create();
-    box->setContentSize({24.f, 24.f});
+    box->setContentSize({R * 2, R * 2});
     box->setAnchorPoint({.5f, .5f});
     auto d = CCDrawNode::create();
     ccColor4F white = {1.f, 1.f, 1.f, 1.f};
-    ccColor4F face = {.22f, .70f, .08f, 1.f};
-    d->drawDot({12.f, 12.f}, 11.f, white);
-    d->drawDot({12.f, 12.f}, 9.2f, face);
-    d->drawSegment({12.f, 12.f}, {12.f, 18.5f}, .9f, white);
-    d->drawSegment({12.f, 12.f}, {16.5f, 12.f}, .9f, white);
-    d->drawDot({12.f, 12.f}, 1.3f, white);
+    ccColor4F black = {0.f, 0.f, 0.f, 1.f};
+    CCPoint c = {R, R};
+    d->drawDot(c, R, black);           // borde negro
+    d->drawDot(c, R - 1.6f, white);    // cara blanca
+    for (int i = 0; i < 12; i++) {
+        float a = i * 3.14159265f / 6.f;
+        bool big = i % 3 == 0;
+        float r1 = R - (big ? 6.f : 4.5f), r2 = R - 2.6f;
+        d->drawSegment({R + std::sin(a) * r1, R + std::cos(a) * r1},
+                       {R + std::sin(a) * r2, R + std::cos(a) * r2}, big ? .8f : .5f, black);
+    }
+    d->drawSegment(c, {R, R + 8.f}, .8f, black);             // minutero
+    d->drawSegment(c, {R + 5.f, R + 1.f}, .9f, black);       // horario
+    d->drawDot(c, 1.4f, black);
     box->addChild(d);
     return box;
 }
 
 class $modify(BotPlayLayer, PlayLayer) {
-    struct Fields { std::string lastClock; };
-
     // Boton de reloj (arriba a la derecha): activa/desactiva el speedhack
     void ensureClock() {
         if (!m_uiLayer) return;
         auto menu = m_uiLayer->getChildByID("bot-clock-menu"_spr);
         if (!menu) {
-            auto spr = CircleButtonSprite::create(makeClockIcon(), CircleBaseColor::Green, CircleBaseSize::Small);
-            auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(BotPlayLayer::onClock));
+            auto btn = CCMenuItemSpriteExtra::create(makeClockIcon(), this, menu_selector(BotPlayLayer::onClock));
             btn->setID("bot-clock-btn"_spr);
-            auto lbl = CCLabelBMFont::create("0.50x", "bigFont.fnt");
-            lbl->setScale(.35f);
-            lbl->setID("bot-clock-lbl"_spr);
-            lbl->setPosition({spr->getContentSize().width / 2, -5.f});
-            btn->addChild(lbl);
             auto m = CCMenu::create();
             m->setPosition({0.f, 0.f});
             m->setID("bot-clock-menu"_spr);
@@ -452,20 +459,10 @@ class $modify(BotPlayLayer, PlayLayer) {
         }
         bool show = (Bot::recording && !Bot::autoOn) || Bot::speedOn;
         menu->setVisible(show);
-        if (!show) return;
-        auto btn = menu->getChildByID("bot-clock-btn"_spr);
-        if (!btn) return;
-        auto lbl = typeinfo_cast<CCLabelBMFont*>(btn->getChildByID("bot-clock-lbl"_spr));
-        if (!lbl) return;
-        std::string txt = Bot::speedOn ? fmt::format("{:.2f}x", Bot::speedValue()) : std::string("OFF");
-        if (txt != m_fields->lastClock) {
-            m_fields->lastClock = txt;
-            lbl->setString(txt.c_str());
-        }
-        lbl->setColor(Bot::speedOn ? ccColor3B{90, 255, 90} : ccColor3B{200, 200, 200});
     }
     void onClock(CCObject*) {
         Bot::speedOn = !Bot::speedOn;
+        Bot::applyTimeScale(true);
         auto msg = Bot::speedOn
             ? fmt::format("Speedhack ON ({:.2f}x)", Bot::speedValue())
             : std::string("Speedhack OFF");
@@ -512,9 +509,8 @@ class $modify(BotPlayLayer, PlayLayer) {
     void update(float dt) {
         if (Bot::autoOn && !Bot::simulating && m_player1 && !m_player1->m_isDead)
             Bot::autoStep(this);
-        // Speedhack: solo acelera/frena el juego, no los menus
-        if (!Bot::simulating && Bot::speedActive())
-            dt *= static_cast<float>(Bot::speedValue());
+        // Speedhack (el simulador del Auto Macro llama a update directo, sin pasar por el reloj)
+        if (!Bot::simulating) Bot::applyTimeScale(true);
         PlayLayer::update(dt);
     }
     void destroyPlayer(PlayerObject* player, GameObject* object) {
@@ -551,6 +547,7 @@ class $modify(BotPlayLayer, PlayLayer) {
         Bot::autoOn = false;
         Bot::lastFrame = -1;
         // Play se queda activado a proposito (v1.4.0)
+        Bot::applyTimeScale(false);
         PlayLayer::onQuit();
     }
 };
@@ -945,16 +942,16 @@ protected:
         addLabel("Record", "bigFont.fnt", {72.f, 150.f}, .32f);
         addLabel("Play", "bigFont.fnt", {158.f, 150.f}, .32f);
 
-        addBtn(mkSpr("Save",   70, "GJ_button_01.png", 26.f, .75f), menu_selector(BotPopup::onSave),   {45.f, 121.f});
-        addBtn(mkSpr("Load",   70, "GJ_button_01.png", 26.f, .75f), menu_selector(BotPopup::onLoad),   {115.f, 121.f});
-        addBtn(mkSpr("Delete", 70, "GJ_button_06.png", 26.f, .75f), menu_selector(BotPopup::onDelete), {185.f, 121.f});
+        addBtn(mkSpr("Save",   46, "GJ_button_01.png", 18.f, .5f), menu_selector(BotPopup::onSave),   {55.f, 121.f});
+        addBtn(mkSpr("Load",   46, "GJ_button_01.png", 18.f, .5f), menu_selector(BotPopup::onLoad),   {115.f, 121.f});
+        addBtn(mkSpr("Delete", 46, "GJ_button_06.png", 18.f, .5f), menu_selector(BotPopup::onDelete), {175.f, 121.f});
 
         // ---- Panel Tools (abajo izquierda) ----
         addPanel(200.f, 80.f, {115.f, 58.f});
         addLabel("Tools", "goldFont.fnt", {115.f, 88.f}, .5f);
-        addBtn(mkSpr(Bot::autoOn ? "Stop Auto" : "Auto Macro", 150, "GJ_button_02.png", 26.f, .75f),
+        addBtn(mkSpr(Bot::autoOn ? "Stop Auto" : "Auto Macro", 100, "GJ_button_02.png", 18.f, .5f),
                menu_selector(BotPopup::onAuto), {115.f, 62.f});
-        addBtn(mkSpr("Import file", 150, "GJ_button_01.png", 26.f, .75f),
+        addBtn(mkSpr("Import file", 100, "GJ_button_01.png", 18.f, .5f),
                menu_selector(BotPopup::onImport), {115.f, 34.f});
 
         // ---- Panel derecho: paginas ----
@@ -983,8 +980,8 @@ protected:
 
         addLabel("Speed", "bigFont.fnt", {244.f, 116.f}, .36f, true, 0);
         m_speedLbl = addLabel(fmt::format("{:.2f}x", Bot::speedValue()).c_str(), "bigFont.fnt", {322.f, 116.f}, .36f, false, 0);
-        addBtn(mkSpr("-", 30, "GJ_button_04.png", 26.f, .7f), menu_selector(BotPopup::onSpeedMinus), {366.f, 116.f}, 0);
-        addBtn(mkSpr("+", 30, "GJ_button_04.png", 26.f, .7f), menu_selector(BotPopup::onSpeedPlus),  {402.f, 116.f}, 0);
+        addBtn(mkSpr("-", 22, "GJ_button_04.png", 18.f, .5f), menu_selector(BotPopup::onSpeedMinus), {368.f, 116.f}, 0);
+        addBtn(mkSpr("+", 22, "GJ_button_04.png", 18.f, .5f), menu_selector(BotPopup::onSpeedPlus),  {398.f, 116.f}, 0);
 
         auto tip = addLabel("Tap the clock (top right) while recording", "bigFont.fnt", {328.f, 84.f}, .26f, false, 0);
         fitLabel(tip, 175.f, .26f);
@@ -1006,7 +1003,7 @@ protected:
             t->setUserObject("key", CCString::create(r.key));
             y -= 32.f;
         }
-        addBtn(mkSpr("More Settings", 150, "GJ_button_04.png", 26.f, .7f),
+        addBtn(mkSpr("More Settings", 100, "GJ_button_04.png", 18.f, .5f),
                menu_selector(BotPopup::onMoreSettings), {328.f, 52.f}, 1);
 
         // Estado actual (se ve en las dos paginas)
@@ -1102,6 +1099,7 @@ public:
 class $modify(BotPause, PauseLayer) {
     void customSetup() {
         PauseLayer::customSetup();
+        Bot::applyTimeScale(false);
         auto spr = CircleButtonSprite::create(
             CCLabelBMFont::create("B", "bigFont.fnt"), CircleBaseColor::Green, CircleBaseSize::Small);
         auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(BotPause::onBot));
