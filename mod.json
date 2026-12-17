@@ -3,7 +3,7 @@
   "gd": { "win": "2.2091", "android": "2.2091", "mac": "2.2091", "ios": "2.2091" },
   "id": "gato.macro-bot",
   "name": "Macro Bot",
-  "version": "v1.4.0",
+  "version": "v1.5.0",
   "developer": "J00bpKidd",
   "description": "Record, save, load and play macros from the pause menu (B button).",
   "tags": ["utility", "universal"],
@@ -12,6 +12,12 @@
       "type": "bool",
       "name": "Auto Safe Mode",
       "description": "Prevents progress, stars and completions from being saved while the bot is recording, playing, running Auto Macro, or using Noclip/Speedhack.",
+      "default": true
+    },
+    "input-fixes": {
+      "type": "bool",
+      "name": "Input Fixes",
+      "description": "Corrects the player's position and speed at every recorded input while playing a macro (like xdBot's input fixes). More accurate playback.",
       "default": true
     },
     "speed-value": {
@@ -26,7 +32,7 @@
       "type": "string",
       "name": "UI Theme",
       "description": "Color style of the Macro Bot menus.",
-      "default": "Default",
+      "default": "Blue",
       "one-of": ["Default", "Dark", "Blue", "Purple", "Red", "Green", "Custom"]
     },
     "custom-color": {
