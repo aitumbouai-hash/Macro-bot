@@ -7,6 +7,7 @@
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/GJGameLevel.hpp>
 #include <Geode/modify/EndLevelLayer.hpp>
+#include <Geode/modify/CCScheduler.hpp>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -144,34 +145,38 @@ namespace Bot {
 
     inline bool noclip = false;
     inline bool speedOn = false;
+    inline bool tpsOn = false;
+    inline int tpsValue = 240;
 
     inline bool autoOn = false;
+    inline bool generating = false;
+    inline float genProgress = 0.f;
+    inline int genMaxFrame = 1;
+    inline int genCurFrame = 0;
     inline bool simulating = false;
     inline bool simDied = false;
     inline bool simDone = false;
     inline bool curDown = false;
-    inline std::vector<Ev> plan;
-    inline size_t planIdx = 0;
-    inline int planStart = -100000;
-    inline int autoDeaths = 0;
-    inline std::vector<Action> prefix;
-    inline size_t prefixIdx = 0;
-    inline int replayUntil = 0;
-    constexpr int BASE_HORIZON = 150;
-    constexpr int MAX_HORIZON = 420;
-    constexpr int MAX_AUTO_DEATHS = 8;
-    constexpr int PLAN_BUDGET_MS = 45;
+    inline std::vector<CCPoint> trajectoryPts;
     constexpr int BASE_TPS = 240;
+    constexpr int STEP_HORIZON = 90;
+    constexpr int MAX_GEN_STEPS = 4000;
 
     inline double speedValue() {
         return std::clamp(Mod::get()->getSettingValue<double>("speed-value"), 0.05, 2.0);
     }
-    inline bool speedActive() { return speedOn && std::abs(speedValue() - 1.0) > 0.001; }
-    inline void resetTimeScale() {
-        auto sch = CCDirector::get()->getScheduler();
+    inline bool speedActive() { return speedOn && !simulating && !generating && std::abs(speedValue() - 1.0) > 0.001; }
+    inline void applyTimeScale(CCScheduler* sch = nullptr) {
+        if (!sch) sch = CCDirector::get()->getScheduler();
+        if (!sch) return;
+        float target = speedActive() ? static_cast<float>(speedValue()) : 1.f;
+        if (std::abs(sch->getTimeScale() - target) > 0.0001f) sch->setTimeScale(target);
+    }
+    inline void resetTimeScale(CCScheduler* sch = nullptr) {
+        if (!sch) sch = CCDirector::get()->getScheduler();
         if (sch && std::abs(sch->getTimeScale() - 1.f) > 0.0001f) sch->setTimeScale(1.f);
     }
-    inline bool botActive() { return recording || playing || autoOn || noclip || speedActive(); }
+    inline bool botActive() { return recording || playing || autoOn || generating || noclip || speedActive() || tpsOn; }
     inline bool setB(char const* key) {
         if (Mod::get()->hasSetting(key)) return Mod::get()->getSettingValue<bool>(key);
         return false;
@@ -185,8 +190,6 @@ namespace Bot {
             FMODAudioEngine::sharedEngine()->playEffect("playSound_01.ogg", 1.f, 0.f, 1.f);
     }
     inline int frameOf(GJBaseGameLayer* l) { return static_cast<int>(l->m_gameState.m_currentProgress); }
-    inline int horizon() { return std::min(MAX_HORIZON, BASE_HORIZON + autoDeaths * 60); }
-    inline int replanEvery() { return std::max(40, horizon() / 2); }
 
     inline std::string endMessage() {
         std::string m = Mod::get()->getSettingValue<std::string>("end-message");
@@ -448,25 +451,40 @@ namespace Bot {
         }
         if (held != wantDown) pl->handleButton(wantDown, 1, true);
     }
-    inline int simulate(PlayLayer* pl, std::vector<Ev> const& evs, bool startDown, int hor) {
+    inline std::vector<std::vector<Ev>> makeCandidates(bool cur) {
+        static const int HOLDS[5] = {4, 9, 16, 26, 42};
+        static const int GAPS[5] = {0, 4, 10, 20, 35};
+        std::vector<std::vector<Ev>> c;
+        c.push_back({});
+        for (int g : GAPS)
+            for (int h : HOLDS)
+                c.push_back({{g, !cur}, {g + h, cur}});
+        for (int g : {0, 6, 16, 30}) c.push_back({{g, !cur}});
+        return c;
+    }
+    inline int evalCandidate(PlayLayer* pl, std::vector<Ev> const& evs, bool startDown, int hor, std::vector<CCPoint>& pts) {
         int start = frameOf(pl);
         auto cp = pl->createCheckpoint();
         if (!cp) return 0;
         cp->retain();
         double extra = pl->m_extraDelta;
         simulating = true; simDied = false; simDone = false;
+        pts.clear();
         size_t i = 0;
         int survived = hor;
         int iters = 0;
-        while (frameOf(pl) < start + hor && iters++ < hor * 4) {
+        while (frameOf(pl) < start + hor && iters++ < hor * 3) {
             int rel = frameOf(pl) - start;
             while (i < evs.size() && evs[i].off <= rel) {
                 pl->handleButton(evs[i].down, 1, true);
                 i++;
             }
             pl->update(1.f / 240.f);
+            if (pl->m_player1 && (iters % 4 == 0)) {
+                pts.push_back(pl->m_player1->getPosition());
+            }
             if (simDied) { survived = std::max(0, frameOf(pl) - start); break; }
-            if (simDone) break;
+            if (simDone) { survived = hor; break; }
         }
         pl->loadFromCheckpoint(cp);
         cp->release();
@@ -476,92 +494,120 @@ namespace Bot {
         simulating = false;
         return survived;
     }
-    inline std::vector<std::vector<Ev>> makeCandidates(bool cur) {
-        static const int HOLDS[3][5] = {{3, 6, 10, 18, 35}, {4, 8, 14, 24, 45}, {2, 5, 12, 22, 50}};
-        static const int GAPS[6] = {0, 3, 8, 15, 25, 40};
-        int variant = autoDeaths % 3;
-        std::vector<std::vector<Ev>> c;
-        c.push_back({});
-        for (int g : GAPS)
-            for (int h : HOLDS[variant])
-                c.push_back({{g, !cur}, {g + h, cur}});
-        for (int g : {0, 5, 15, 30}) c.push_back({{g, !cur}});
-        return c;
+    inline void cancelGeneration() {
+        generating = false;
+        genProgress = 0.f;
+        trajectoryPts.clear();
     }
-    inline void replan(PlayLayer* pl) {
-        bool cur = curDown;
-        int hor = horizon();
-        auto cands = makeCandidates(cur);
-        auto t0 = std::chrono::steady_clock::now();
-        int bestLen = -1; size_t best = 0;
-        for (size_t c = 0; c < cands.size(); c++) {
-            if (c > 0) {
-                auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - t0).count();
-                if (ms > PLAN_BUDGET_MS) break;
-            }
-            int len = simulate(pl, cands[c], cur, hor);
-            if (len > bestLen) { bestLen = len; best = c; }
-            if (len >= hor) break;
-        }
-        plan = cands[best];
-        planIdx = 0;
-        planStart = frameOf(pl);
-    }
-    inline void stopAuto(char const* msg, bool ok) {
-        autoOn = false; recording = false; plan.clear(); prefix.clear(); prefixIdx = 0; replayUntil = 0;
-        Notification::create(msg, ok ? NotificationIcon::Success : NotificationIcon::Error)->show();
-    }
-    inline void startAuto() {
-        auto pl = PlayLayer::get();
+    inline void startGeneration(PlayLayer* pl) {
         if (!pl) return;
-        macro.clear(); macroName.clear(); idx = 0; lastFrame = -1; fixStarted = false;
-        playing = false; recording = true; autoOn = true;
-        curDown = false; plan.clear(); planIdx = 0; planStart = -100000;
-        autoDeaths = 0; prefix.clear(); prefixIdx = 0; replayUntil = 0;
-        if (!pl->m_isPracticeMode) pl->togglePracticeMode(true);
-        if (auto pause = CCDirector::get()->getRunningScene()->getChildByType<PauseLayer>(0))
-            pause->onResume(nullptr);
+        macro.clear();
+        macroName = levelName().empty() ? "AutoGenerated" : levelName() + "_Auto";
+        idx = 0;
+        lastFrame = -1;
+        fixStarted = false;
+        playing = false;
+        recording = false;
+        autoOn = false;
+        generating = true;
+        simDone = false;
+        curDown = false;
+        trajectoryPts.clear();
+        genMaxFrame = std::max(500, static_cast<int>(pl->m_levelLength > 0.f ? pl->m_levelLength * 8.f : 4000.f));
+        genCurFrame = 0;
+        genProgress = 0.f;
+        syncHold(pl, false);
         pl->resetLevel();
-        Notification::create("Auto Macro started. Do not touch the screen.", NotificationIcon::Info)->show();
     }
-    inline void onAutoReset() {
-        curDown = false; plan.clear(); planIdx = 0; planStart = -100000; prefixIdx = 0;
-    }
-    inline void onAutoDeath(PlayLayer* pl) {
-        autoDeaths++;
-        if (autoDeaths > MAX_AUTO_DEATHS) {
-            stopAuto("Auto Macro failed: too many deaths.", false);
-            return;
-        }
-        int d = frameOf(pl);
-        int back = 90 + 45 * autoDeaths;
-        replayUntil = std::max(0, d - back);
-        prefix.clear();
-        for (auto& a : macro) if (a.frame < replayUntil) prefix.push_back(a);
-        prefixIdx = 0;
-        auto msg = fmt::format("Auto Macro retry {}/{}", autoDeaths, MAX_AUTO_DEATHS);
-        Notification::create(msg, NotificationIcon::Info)->show();
-    }
-    inline void autoStep(PlayLayer* pl) {
-        int f = frameOf(pl);
-        while (prefixIdx < prefix.size() && prefix[prefixIdx].frame <= f) {
-            auto a = prefix[prefixIdx++];
-            if (a.button == 1 && a.p1) curDown = a.down;
-            pl->handleButton(a.down, a.button, a.p1);
-            if (a.down) clickSound();
-        }
-        if (f < replayUntil) return;
-        if (f < planStart || f >= planStart + replanEvery())
-            replan(pl);
-        while (planIdx < plan.size() && planStart + plan[planIdx].off <= f) {
-            curDown = plan[planIdx].down;
-            pl->handleButton(curDown, 1, true);
-            if (curDown) clickSound();
-            planIdx++;
+    inline void stepGeneration(PlayLayer* pl, int stepsBudget) {
+        if (!generating || !pl) return;
+        int steps = 0;
+        while (generating && steps++ < stepsBudget) {
+            if (simDone) {
+                generating = false;
+                autoOn = true;
+                genProgress = 1.f;
+                std::sort(macro.begin(), macro.end(), [](auto& a, auto& b){ return a.frame < b.frame; });
+                break;
+            }
+            int curF = frameOf(pl);
+            genCurFrame = curF;
+            genMaxFrame = std::max(genMaxFrame, curF + STEP_HORIZON * 2);
+            genProgress = std::clamp(static_cast<float>(curF) / static_cast<float>(genMaxFrame), 0.f, 0.99f);
+
+            auto cands = makeCandidates(curDown);
+            int bestLen = -1;
+            size_t bestIdx = 0;
+            std::vector<CCPoint> bestPts;
+            for (size_t c = 0; c < cands.size(); c++) {
+                std::vector<CCPoint> candPts;
+                int len = evalCandidate(pl, cands[c], curDown, STEP_HORIZON, candPts);
+                if (len > bestLen) {
+                    bestLen = len;
+                    bestIdx = c;
+                    bestPts = std::move(candPts);
+                }
+                if (simDone || len >= STEP_HORIZON) break;
+            }
+            if (!bestPts.empty()) {
+                for (auto& pt : bestPts) {
+                    trajectoryPts.push_back(pt);
+                    if (trajectoryPts.size() > 600) trajectoryPts.erase(trajectoryPts.begin());
+                }
+            }
+            for (auto const& ev : cands[bestIdx]) {
+                int absF = curF + ev.off;
+                Action a{absF, 1, ev.down, true};
+                if (pl->m_player1) {
+                    a.x = pl->m_player1->getPositionX();
+                    a.y = pl->m_player1->getPositionY();
+                    a.rot = pl->m_player1->getRotation();
+                    a.yv = static_cast<float>(pl->m_player1->m_yVelocity);
+                    a.fix = true;
+                }
+                macro.push_back(a);
+            }
+            int targetF = curF + std::max(1, bestLen);
+            int guard = 0;
+            size_t evP = 0;
+            auto const& chosen = cands[bestIdx];
+            while (frameOf(pl) < targetF && guard++ < STEP_HORIZON * 3 && !simDone) {
+                int rel = frameOf(pl) - curF;
+                while (evP < chosen.size() && chosen[evP].off <= rel) {
+                    curDown = chosen[evP].down;
+                    pl->handleButton(curDown, 1, true);
+                    evP++;
+                }
+                pl->update(1.f / 240.f);
+                if (simDied) break;
+            }
+            if (simDied && bestLen <= 1) {
+                generating = false;
+                genProgress = 0.f;
+                macro.clear();
+                Notification::create("Auto Macro could not find a safe route.", NotificationIcon::Error)->show();
+                break;
+            }
+            if (guard >= MAX_GEN_STEPS * 10) {
+                generating = false;
+                genProgress = 0.f;
+                Notification::create("Auto Macro stopped: limit reached.", NotificationIcon::Error)->show();
+                break;
+            }
         }
     }
 }
+
+class $modify(BotScheduler, CCScheduler) {
+    void update(float dt) {
+        if (PlayLayer::get()) {
+            Bot::applyTimeScale(this);
+        } else {
+            Bot::resetTimeScale(this);
+        }
+        CCScheduler::update(dt);
+    }
+};
 
 class $modify(BotGJBGL, GJBaseGameLayer) {
     void handleButton(bool down, int button, bool p1) {
@@ -582,6 +628,23 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
             }
         }
         GJBaseGameLayer::handleButton(down, button, p1);
+    }
+
+    void update(float dt) {
+        if (Bot::simulating || Bot::generating) {
+            GJBaseGameLayer::update(dt);
+            return;
+        }
+        if (PlayLayer::get() && Bot::tpsOn && Bot::tpsValue > 0) {
+            float step = 1.f / static_cast<float>(Bot::tpsValue);
+            int subTicks = std::clamp(static_cast<int>(std::round(dt / step)), 1, 16);
+            float subDt = dt / static_cast<float>(subTicks);
+            for (int i = 0; i < subTicks; i++) {
+                GJBaseGameLayer::update(subDt);
+            }
+            return;
+        }
+        GJBaseGameLayer::update(dt);
     }
 
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
@@ -654,6 +717,93 @@ static CCNode* makeClockIcon() {
     return box;
 }
 
+class AutoGenPopup : public Popup {
+    CCLabelBMFont* m_pctLbl = nullptr;
+    CCDrawNode* m_bar = nullptr;
+    bool m_notifiedDone = false;
+
+protected:
+    bool init() {
+        if (!Popup::init(320.f, 140.f, "square02_001.png")) return false;
+        m_bgSprite->setColor({24, 30, 48});
+        this->setTitle("Auto Macro");
+        auto sz = m_mainLayer->getContentSize();
+
+        auto info = CCLabelBMFont::create("Finding routes through the level...", "bigFont.fnt");
+        info->setScale(.34f);
+        info->setPosition({sz.width / 2, sz.height - 44.f});
+        m_mainLayer->addChild(info);
+
+        auto bgBar = CCScale9Sprite::create("square02_001.png", {0, 0, 80, 80});
+        bgBar->setContentSize({250.f, 18.f});
+        bgBar->setColor({10, 12, 18});
+        bgBar->setOpacity(200);
+        bgBar->setPosition({sz.width / 2, sz.height / 2 - 4.f});
+        m_mainLayer->addChild(bgBar);
+
+        m_bar = CCDrawNode::create();
+        m_bar->setPosition({sz.width / 2 - 122.f, sz.height / 2 - 11.f});
+        m_mainLayer->addChild(m_bar, 5);
+
+        m_pctLbl = CCLabelBMFont::create("0%", "bigFont.fnt");
+        m_pctLbl->setScale(.36f);
+        m_pctLbl->setPosition({sz.width / 2, sz.height / 2 - 26.f});
+        m_mainLayer->addChild(m_pctLbl);
+
+        auto cancelBtn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Cancel", 86, true, "goldFont.fnt", "GJ_button_06.png", 24.f, .5f),
+            this, menu_selector(AutoGenPopup::onCancel));
+        cancelBtn->setPosition({sz.width / 2, 22.f});
+        m_buttonMenu->addChild(cancelBtn);
+
+        this->schedule(schedule_selector(AutoGenPopup::onTick), 0.02f);
+        return true;
+    }
+
+    void drawBar(float p) {
+        m_bar->clear();
+        float clamped = std::clamp(p, 0.f, 1.f);
+        float w = 244.f * clamped;
+        if (w > 1.f) {
+            CCPoint pts[4] = {{0.f, 0.f}, {w, 0.f}, {w, 14.f}, {0.f, 14.f}};
+            m_bar->drawPolygon(pts, 4, {0.2f, 0.85f, 0.35f, 1.f}, 0.f, {0.f, 0.f, 0.f, 0.f});
+        }
+        int pct = static_cast<int>(std::round(clamped * 100.f));
+        m_pctLbl->setString(fmt::format("{}%", pct).c_str());
+    }
+
+    void onTick(float) {
+        if (auto pl = PlayLayer::get(); pl && Bot::generating) {
+            Bot::stepGeneration(pl, 2);
+        }
+        drawBar(Bot::genProgress);
+        if (!Bot::generating && !m_notifiedDone) {
+            m_notifiedDone = true;
+            if (!Bot::macro.empty()) {
+                Bot::playing = true;
+                Bot::idx = 0;
+                Bot::lastFrame = -1;
+                Bot::fixStarted = false;
+                Notification::create("Macro generated and loaded! Playing from 0%.", NotificationIcon::Success)->show();
+            }
+            this->onClose(nullptr);
+        }
+    }
+
+    void onCancel(CCObject*) {
+        Bot::cancelGeneration();
+        Notification::create("Auto Macro cancelled.", NotificationIcon::Info)->show();
+        this->onClose(nullptr);
+    }
+
+public:
+    static AutoGenPopup* create() {
+        auto r = new AutoGenPopup();
+        if (r->init()) { r->autorelease(); return r; }
+        delete r; return nullptr;
+    }
+};
+
 class $modify(BotPlayLayer, PlayLayer) {
     struct Fields { bool quitting = false; };
 
@@ -677,6 +827,7 @@ class $modify(BotPlayLayer, PlayLayer) {
     }
     void onClock(CCObject*) {
         Bot::speedOn = !Bot::speedOn;
+        Bot::applyTimeScale();
         auto msg = Bot::speedOn
             ? fmt::format("Speedhack ON ({:.2f}x)", Bot::speedValue())
             : std::string("Speedhack OFF");
@@ -686,9 +837,25 @@ class $modify(BotPlayLayer, PlayLayer) {
     void postUpdate(float dt) {
         PlayLayer::postUpdate(dt);
         if (Bot::simulating) return;
+        if (!Bot::generating) Bot::applyTimeScale();
         bool active = Bot::botActive();
 
         this->ensureClock();
+
+        auto traj = typeinfo_cast<CCDrawNode*>(this->getChildByID("bot-trajectory"_spr));
+        if (!traj) {
+            traj = CCDrawNode::create();
+            traj->setID("bot-trajectory"_spr);
+            this->addChild(traj, 900);
+        }
+        traj->clear();
+        if (Bot::autoOn && m_objectLayer && Bot::trajectoryPts.size() > 1) {
+            for (size_t i = 1; i < Bot::trajectoryPts.size(); i++) {
+                CCPoint p1 = m_objectLayer->convertToWorldSpace(Bot::trajectoryPts[i - 1]);
+                CCPoint p2 = m_objectLayer->convertToWorldSpace(Bot::trajectoryPts[i]);
+                traj->drawSegment(p1, p2, 1.8f, {0.2f, 0.95f, 0.45f, 0.85f});
+            }
+        }
 
         auto dot = this->getChildByID("cheat-dot"_spr);
         if (!dot) {
@@ -720,24 +887,20 @@ class $modify(BotPlayLayer, PlayLayer) {
         wm->setVisible(active && Bot::setB("watermark"));
     }
     void update(float dt) {
-        if (Bot::autoOn && !Bot::simulating && m_player1 && !m_player1->m_isDead)
-            Bot::autoStep(this);
-        float d = dt;
-        if (!Bot::simulating && Bot::speedActive())
-            d = dt * static_cast<float>(Bot::speedValue());
-        PlayLayer::update(d);
+        if (Bot::generating) return;
+        PlayLayer::update(dt);
     }
     void destroyPlayer(PlayerObject* player, GameObject* object) {
         if (Bot::simulating) { Bot::simDied = true; return; }
+        if (Bot::generating) { Bot::simDied = true; return; }
         if (Bot::noclip && object != m_anticheatSpike) return;
-        if (Bot::autoOn && player && !player->m_isDead) Bot::onAutoDeath(this);
         PlayLayer::destroyPlayer(player, object);
     }
     void levelComplete() {
         if (Bot::simulating) { Bot::simDone = true; return; }
+        if (Bot::generating) { Bot::simDone = true; return; }
         bool used = Bot::botActive();
-        if (Bot::autoOn) Bot::stopAuto("Auto Macro finished the level!", true);
-        else if (Bot::recording) {
+        if (Bot::recording) {
             Bot::recording = false;
             Notification::create("Macro recorded (level complete)", NotificationIcon::Success)->show();
         }
@@ -752,7 +915,6 @@ class $modify(BotPlayLayer, PlayLayer) {
         if (Bot::forcedTest) { m_isTestMode = false; Bot::forcedTest = false; }
         Bot::completedWithBot = false;
         Bot::fixStarted = false;
-        if (Bot::autoOn) Bot::onAutoReset();
         PlayLayer::resetLevel();
     }
     void onQuit() {
@@ -761,12 +923,13 @@ class $modify(BotPlayLayer, PlayLayer) {
             if (auto m = m_uiLayer->getChildByID("bot-clock-menu"_spr)) m->setVisible(false);
         }
         if (Bot::forcedTest) { m_isTestMode = false; Bot::forcedTest = false; }
-        if (Bot::recording && !Bot::autoOn && !Bot::macro.empty()) {
+        if (Bot::recording && !Bot::macro.empty()) {
             Notification::create("Recording stopped. Your inputs are kept: open Macro Bot in any level to Save or Play.",
                                  NotificationIcon::Info)->show();
         }
         Bot::recording = false;
         Bot::autoOn = false;
+        Bot::cancelGeneration();
         Bot::lastFrame = -1;
         Bot::fixStarted = false;
         Bot::speedOn = false;
@@ -1275,6 +1438,7 @@ protected:
     std::vector<CCNode*> m_pg[2];
     int m_curPage = 0;
     CCLabelBMFont* m_speedLbl = nullptr;
+    CCLabelBMFont* m_tpsLbl = nullptr;
     CCDrawNode* m_dots = nullptr;
 
     template <typename T>
@@ -1403,24 +1567,31 @@ protected:
 
         addLabel("HACKS", "goldFont.fnt", {RCX, 228.f}, .56f, false, 0);
 
-        addPanel(190.f, 26.f, {RCX, 190.f}, 0, 65);
-        addLabel("Speedhack", "bigFont.fnt", {248.f, 190.f}, .31f, true, 0);
-        m_speedLbl = addLabel(fmt::format("{:.2f}", Bot::speedValue()).c_str(), "bigFont.fnt", {366.f, 190.f}, .31f, false, 0);
-        addBtn(arrowSpr(false, .32f), menu_selector(BotPopup::onSpeedMinus), {342.f, 190.f}, 0);
-        addBtn(arrowSpr(true,  .32f), menu_selector(BotPopup::onSpeedPlus),  {390.f, 190.f}, 0);
-        addTog(menu_selector(BotPopup::onSpeedTog), Bot::speedOn, {414.f, 190.f}, .54f, 0);
+        addPanel(190.f, 25.f, {RCX, 192.f}, 0, 65);
+        addLabel("Speedhack", "bigFont.fnt", {248.f, 192.f}, .29f, true, 0);
+        m_speedLbl = addLabel(fmt::format("{:.2f}", Bot::speedValue()).c_str(), "bigFont.fnt", {366.f, 192.f}, .29f, false, 0);
+        addBtn(arrowSpr(false, .30f), menu_selector(BotPopup::onSpeedMinus), {342.f, 192.f}, 0);
+        addBtn(arrowSpr(true,  .30f), menu_selector(BotPopup::onSpeedPlus),  {390.f, 192.f}, 0);
+        addTog(menu_selector(BotPopup::onSpeedTog), Bot::speedOn, {414.f, 192.f}, .50f, 0);
 
-        addPanel(190.f, 26.f, {RCX, 158.f}, 0, 65);
-        addLabel("Noclip", "bigFont.fnt", {248.f, 158.f}, .31f, true, 0);
-        addTog(menu_selector(BotPopup::onNoclip), Bot::noclip, {414.f, 158.f}, .54f, 0);
+        addPanel(190.f, 25.f, {RCX, 163.f}, 0, 65);
+        addLabel("TPS", "bigFont.fnt", {248.f, 163.f}, .29f, true, 0);
+        m_tpsLbl = addLabel(std::to_string(Bot::tpsValue).c_str(), "bigFont.fnt", {366.f, 163.f}, .29f, false, 0);
+        addBtn(arrowSpr(false, .30f), menu_selector(BotPopup::onTpsMinus), {342.f, 163.f}, 0);
+        addBtn(arrowSpr(true,  .30f), menu_selector(BotPopup::onTpsPlus),  {390.f, 163.f}, 0);
+        addTog(menu_selector(BotPopup::onTpsTog), Bot::tpsOn, {414.f, 163.f}, .50f, 0);
 
-        addPanel(190.f, 26.f, {RCX, 126.f}, 0, 65);
-        addLabel("Input Fixes", "bigFont.fnt", {248.f, 126.f}, .31f, true, 0);
-        auto fixT = addTog(menu_selector(BotPopup::onSetting), Bot::setBDef("input-fixes", true), {414.f, 126.f}, .54f, 0);
+        addPanel(190.f, 25.f, {RCX, 134.f}, 0, 65);
+        addLabel("Noclip", "bigFont.fnt", {248.f, 134.f}, .29f, true, 0);
+        addTog(menu_selector(BotPopup::onNoclip), Bot::noclip, {414.f, 134.f}, .50f, 0);
+
+        addPanel(190.f, 25.f, {RCX, 105.f}, 0, 65);
+        addLabel("Input Fixes", "bigFont.fnt", {248.f, 105.f}, .29f, true, 0);
+        auto fixT = addTog(menu_selector(BotPopup::onSetting), Bot::setBDef("input-fixes", true), {414.f, 105.f}, .50f, 0);
         fixT->setUserObject("key", CCString::create("input-fixes"));
 
-        auto tip = addLabel("Clock button (top right) toggles speed in a level", "bigFont.fnt", {RCX, 88.f}, .25f, false, 0);
-        fitLabel(tip, 188.f, .25f);
+        auto tip = addLabel("Clock button (top right) toggles speed in a level", "bigFont.fnt", {RCX, 76.f}, .24f, false, 0);
+        fitLabel(tip, 188.f, .24f);
         tip->setOpacity(175);
 
         addLabel("SETTINGS", "goldFont.fnt", {RCX, 228.f}, .56f, false, 1);
@@ -1445,7 +1616,7 @@ protected:
             {mkSpr("More Settings", 104, "GJ_button_04.png", 20.f, .44f), menu_selector(BotPopup::onMoreSettings)},
         }, RCX, 68.f, 0.f, 190.f, 1);
 
-        std::string mode = Bot::autoOn ? "Auto Macro" : Bot::recording ? "Recording" : Bot::playing ? "Playing" : "Idle";
+        std::string mode = Bot::generating ? "Generating" : Bot::autoOn ? "Auto Macro" : Bot::recording ? "Recording" : Bot::playing ? "Playing" : "Idle";
         std::string nm = !Bot::macroName.empty() ? Bot::macroName : (Bot::macro.empty() ? "none" : "unsaved");
         std::string st = nm + " | " + mode;
         addPanel(190.f, 22.f, {W / 2, 22.f}, -1, 90);
@@ -1469,23 +1640,33 @@ protected:
             "<cg>Record</c>: records your inputs (practice mode).\n"
             "<cg>Play</c>: replays the loaded macro.\n"
             "<cg>Auto Restart</c>: restarts the level when enabling Play.\n"
-            "<cg>Save / Load</c>: manage your macros.\n"
-            "<cg>Trash icon (bottom-right)</c>: delete saved macros.\n"
-            "<cg>Folder icon</c>: export macros.\n"
-            "<cg>Gear icon (bottom-left)</c>: open mod settings.\n"
+            "<cg>TPS</c>: adjusts physics tick rate in hacks.\n"
+            "<cg>Auto Macro</c>: simulates routes with a progress bar and loads the macro.\n"
             "<cg>Import File</c>: .macro, .gdr (xdBot) and .gdr.json.",
             "OK")->show();
     }
     void onPageFlip(CCObject*) { m_curPage = 1 - m_curPage; showPage(); }
     void onNoclip(CCObject* s) { Bot::noclip = !static_cast<CCMenuItemToggler*>(s)->isToggled(); }
-    void onSpeedTog(CCObject* s) { Bot::speedOn = !static_cast<CCMenuItemToggler*>(s)->isToggled(); }
+    void onSpeedTog(CCObject* s) {
+        Bot::speedOn = !static_cast<CCMenuItemToggler*>(s)->isToggled();
+        Bot::applyTimeScale();
+    }
     void changeSpeed(double delta) {
         double v = std::clamp(std::round((Bot::speedValue() + delta) * 100.0) / 100.0, 0.05, 2.0);
         Mod::get()->setSettingValue<double>("speed-value", v);
         m_speedLbl->setString(fmt::format("{:.2f}", v).c_str());
+        if (Bot::speedOn) Bot::applyTimeScale();
     }
     void onSpeedMinus(CCObject*) { changeSpeed(-0.05); }
     void onSpeedPlus(CCObject*) { changeSpeed(0.05); }
+
+    void onTpsTog(CCObject* s) { Bot::tpsOn = !static_cast<CCMenuItemToggler*>(s)->isToggled(); }
+    void changeTps(int delta) {
+        Bot::tpsValue = std::clamp(Bot::tpsValue + delta, 30, 960);
+        m_tpsLbl->setString(std::to_string(Bot::tpsValue).c_str());
+    }
+    void onTpsMinus(CCObject*) { changeTps(-30); }
+    void onTpsPlus(CCObject*) { changeTps(30); }
 
     void onRecordTog(CCObject* s) {
         bool on = !static_cast<CCMenuItemToggler*>(s)->isToggled();
@@ -1497,6 +1678,7 @@ protected:
         auto pl = PlayLayer::get();
         if (!pl) return;
         Bot::autoOn = false;
+        Bot::cancelGeneration();
         Bot::macro.clear(); Bot::macroName.clear(); Bot::idx = 0; Bot::lastFrame = -1; Bot::fixStarted = false;
         Bot::playing = false;
         Bot::recording = true;
@@ -1520,6 +1702,7 @@ protected:
         if (on) {
             Bot::recording = false;
             Bot::autoOn = false;
+            Bot::cancelGeneration();
             Bot::idx = 0;
             Bot::lastFrame = -1;
             if (Bot::setBDef("auto-restart-play", true)) {
@@ -1547,22 +1730,26 @@ protected:
     void onExportInputs(CCObject*) { ExportSelectPopup::create(false)->show(); }
     void onMoreSettings(CCObject*) { geode::openSettingsPopup(Mod::get()); }
     void onAuto(CCObject*) {
-        if (!PlayLayer::get()) return;
+        auto pl = PlayLayer::get();
+        if (!pl) return;
         if (Bot::autoOn) {
-            Bot::stopAuto("Auto Macro stopped.", true);
+            Bot::autoOn = false;
+            Bot::trajectoryPts.clear();
+            Notification::create("Auto Macro stopped.", NotificationIcon::Info)->show();
             this->onClose(nullptr);
             return;
         }
         Ref<BotPopup> self = this;
-        geode::createQuickPopup("Auto Macro (experimental)",
-            "This feature searches for a safe path through the level and clicks automatically. "
-            "If it dies it goes back a bit and retries (up to 8 times). "
-            "It is <cr>NOT 100% accurate</c>, it can fail, be slow while generating, or even crash the game. "
+        geode::createQuickPopup("Auto Macro",
+            "This will search for a safe route from 0% to 100% with a progress bar and load the resulting macro.\n"
             "Do you want to continue?",
-            "Cancel", "Accept", [self](auto*, bool btn2) {
+            "Cancel", "Accept", [self, pl](auto*, bool btn2) {
                 if (!btn2) return;
                 self->onClose(nullptr);
-                Bot::startAuto();
+                if (auto pause = CCDirector::get()->getRunningScene()->getChildByType<PauseLayer>(0))
+                    pause->onResume(nullptr);
+                Bot::startGeneration(pl);
+                AutoGenPopup::create()->show();
             });
     }
 public:
