@@ -3,7 +3,7 @@
   "gd": { "win": "2.2091", "android": "2.2091", "mac": "2.2091", "ios": "2.2091" },
   "id": "gato.macro-bot",
   "name": "Macro Bot",
-  "version": "v1.2.0",
+  "version": "v1.4.0",
   "developer": "J00bpKidd",
   "description": "Record, save, load and play macros from the pause menu (B button).",
   "tags": ["utility", "universal"],
@@ -11,8 +11,16 @@
     "auto-safe-mode": {
       "type": "bool",
       "name": "Auto Safe Mode",
-      "description": "Prevents progress, stars and completions from being saved while the bot is recording, playing or running Auto Macro.",
+      "description": "Prevents progress, stars and completions from being saved while the bot is recording, playing, running Auto Macro, or using Noclip/Speedhack.",
       "default": true
+    },
+    "speed-value": {
+      "type": "float",
+      "name": "Speedhack Speed",
+      "description": "Game speed used by the Speedhack (clock button). 1.0 is normal speed.",
+      "default": 0.5,
+      "min": 0.05,
+      "max": 2.0
     },
     "theme": {
       "type": "string",
