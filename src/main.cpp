@@ -1,5 +1,7 @@
 #include <Geode/Geode.hpp>
 #include <Geode/ui/GeodeUI.hpp>
+#include <Geode/utils/async.hpp>
+#include <Geode/utils/file.hpp>
 #include <Geode/modify/PauseLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
@@ -9,6 +11,7 @@
 #include <fstream>
 #include <sstream>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 
 using namespace geode::prelude;
@@ -29,6 +32,10 @@ namespace Bot {
     inline bool completedWithBot = false;
     inline bool forcedTest = false;
 
+    // Hacks
+    inline bool noclip = false;
+    inline bool speedOn = false;
+
     // Auto Macro
     inline bool autoOn = false;
     inline bool simulating = false;
@@ -38,17 +45,29 @@ namespace Bot {
     inline std::vector<Ev> plan;
     inline size_t planIdx = 0;
     inline int planStart = -100000;
-    constexpr int HORIZON = 150;
-    constexpr int REPLAN_EVERY = 75;
+    inline int autoDeaths = 0;
+    inline std::vector<Action> prefix; // parte segura que se repite despues de morir
+    inline size_t prefixIdx = 0;
+    inline int replayUntil = 0;
+    constexpr int BASE_HORIZON = 150;
+    constexpr int MAX_HORIZON = 420;
+    constexpr int MAX_AUTO_DEATHS = 8;
+    constexpr int PLAN_BUDGET_MS = 45; // maximo de tiempo pensando por cada plan
     constexpr int BASE_TPS = 240;
 
-    inline bool botActive() { return recording || playing || autoOn; }
+    inline double speedValue() {
+        return std::clamp(Mod::get()->getSettingValue<double>("speed-value"), 0.05, 2.0);
+    }
+    inline bool speedActive() { return speedOn && std::abs(speedValue() - 1.0) > 0.001; }
+    inline bool botActive() { return recording || playing || autoOn || noclip || speedActive(); }
     inline bool setB(char const* key) { return Mod::get()->getSettingValue<bool>(key); }
     inline void clickSound() {
         if (setB("click-sounds"))
             FMODAudioEngine::sharedEngine()->playEffect("playSound_01.ogg", 1.f, 0.f, 1.f);
     }
     inline int frameOf(GJBaseGameLayer* l) { return static_cast<int>(l->m_gameState.m_currentProgress); }
+    inline int horizon() { return std::min(MAX_HORIZON, BASE_HORIZON + autoDeaths * 60); }
+    inline int replanEvery() { return std::max(40, horizon() / 2); }
 
     // Mensaje final: se puede cambiar, pero nunca queda vacio
     inline std::string endMessage() {
@@ -84,9 +103,13 @@ namespace Bot {
         std::error_code ec;
         return fs::is_directory(xdDir(), ec);
     }
+    // Deja letras, numeros, espacios, _ y -. Los bytes UTF-8 (acentos, ñ) tambien pasan.
     inline std::string clean(std::string n) {
         std::string o;
-        for (char c : n) if (isalnum((unsigned char)c) || c == ' ' || c == '_' || c == '-') o += c;
+        for (char c : n) {
+            auto u = static_cast<unsigned char>(c);
+            if (u >= 128 || isalnum(u) || c == ' ' || c == '_' || c == '-') o += c;
+        }
         return o;
     }
     inline std::string levelName() {
@@ -120,7 +143,7 @@ namespace Bot {
         std::ofstream f(xdDir() / (n + ".gdr.json"));
         if (!f) return false;
         int last = macro.empty() ? 0 : macro.back().frame;
-        f << "{\"author\":\"\",\"botInfo\":{\"name\":\"Macro Bot\",\"version\":\"1.2.0\"},"
+        f << "{\"author\":\"\",\"botInfo\":{\"name\":\"Macro Bot\",\"version\":\"1.4.0\"},"
           << "\"description\":\"\",\"duration\":" << (last / 240.0) << ",\"gameVersion\":2.2091,"
           << "\"framerate\":240.0,\"inputs\":[";
         for (size_t i = 0; i < macro.size(); i++) {
@@ -146,16 +169,6 @@ namespace Bot {
         std::vector<std::string> r; std::error_code ec;
         for (auto& e : fs::directory_iterator(dir(), ec))
             if (e.path().extension() == ".macro") r.push_back(e.path().stem().string());
-        std::sort(r.begin(), r.end());
-        return r;
-    }
-    inline std::vector<fs::path> listXd() {
-        std::vector<fs::path> r; std::error_code ec;
-        if (!xdExists()) return r;
-        for (auto& e : fs::directory_iterator(xdDir(), ec)) {
-            auto fn = e.path().filename().string();
-            if (fn.size() > 9 && fn.substr(fn.size() - 9) == ".gdr.json") r.push_back(e.path());
-        }
         std::sort(r.begin(), r.end());
         return r;
     }
@@ -211,23 +224,34 @@ namespace Bot {
         if (m.empty()) return false;
         std::sort(m.begin(), m.end(), [](auto& x, auto& y){ return x.frame < y.frame; });
         auto fn = path.filename().string();
-        outName = clean(fn.substr(0, fn.size() - 9));
+        outName = clean(fn.size() > 9 ? fn.substr(0, fn.size() - 9) : fn);
         if (outName.empty()) outName = "imported";
         macro = std::move(m); idx = 0; lastFrame = -1; macroName = outName;
         return true;
     }
 
     // ---- Auto Macro ----
-    inline int simulate(PlayLayer* pl, std::vector<Ev> const& evs, bool startDown) {
+    // Deja el boton igual que antes de simular (solo si hace falta, para no meter un click extra)
+    inline void syncHold(PlayLayer* pl, bool wantDown) {
+        bool held = false;
+        if (pl->m_player1) {
+            auto it = pl->m_player1->m_holdingButtons.find(1);
+            held = it != pl->m_player1->m_holdingButtons.end() && it->second;
+        }
+        if (held != wantDown) pl->handleButton(wantDown, 1, true);
+    }
+    // Simula `evs` durante `hor` frames y devuelve cuantos frames sobrevivio
+    inline int simulate(PlayLayer* pl, std::vector<Ev> const& evs, bool startDown, int hor) {
         int start = frameOf(pl);
         auto cp = pl->createCheckpoint();
         if (!cp) return 0;
         cp->retain();
+        double extra = pl->m_extraDelta;
         simulating = true; simDied = false; simDone = false;
         size_t i = 0;
-        int survived = HORIZON;
+        int survived = hor;
         int iters = 0;
-        while (frameOf(pl) < start + HORIZON && iters++ < HORIZON * 4) {
+        while (frameOf(pl) < start + hor && iters++ < hor * 4) {
             int rel = frameOf(pl) - start;
             while (i < evs.size() && evs[i].off <= rel) {
                 pl->handleButton(evs[i].down, 1, true);
@@ -239,30 +263,47 @@ namespace Bot {
         }
         pl->loadFromCheckpoint(cp);
         cp->release();
+        pl->m_extraDelta = extra;
         pl->m_gameState.m_currentProgress = start;
-        pl->handleButton(startDown, 1, true);
+        syncHold(pl, startDown);
         simulating = false;
         return survived;
     }
+    // Patrones de click que prueba el bot, de simple a complejo
+    inline std::vector<std::vector<Ev>> makeCandidates(bool cur) {
+        static const int HOLDS[3][5] = {{3, 6, 10, 18, 35}, {4, 8, 14, 24, 45}, {2, 5, 12, 22, 50}};
+        static const int GAPS[6] = {0, 3, 8, 15, 25, 40};
+        int variant = autoDeaths % 3; // cada reintento prueba duraciones distintas
+        std::vector<std::vector<Ev>> c;
+        c.push_back({});
+        for (int g : GAPS)
+            for (int h : HOLDS[variant])
+                c.push_back({{g, !cur}, {g + h, cur}});
+        for (int g : {0, 5, 15, 30}) c.push_back({{g, !cur}});
+        return c;
+    }
     inline void replan(PlayLayer* pl) {
         bool cur = curDown;
-        std::vector<std::vector<Ev>> cands;
-        cands.push_back({});
-        cands.push_back({{0, !cur}});
-        for (int t : {10, 25, 50}) cands.push_back({{0, !cur}, {t, cur}});
-        for (int d : {12, 30}) cands.push_back({{d, !cur}});
+        int hor = horizon();
+        auto cands = makeCandidates(cur);
+        auto t0 = std::chrono::steady_clock::now();
         int bestLen = -1; size_t best = 0;
         for (size_t c = 0; c < cands.size(); c++) {
-            int len = simulate(pl, cands[c], cur);
+            if (c > 0) {
+                auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0).count();
+                if (ms > PLAN_BUDGET_MS) break; // no congelar el juego
+            }
+            int len = simulate(pl, cands[c], cur, hor);
             if (len > bestLen) { bestLen = len; best = c; }
-            if (len >= HORIZON) break;
+            if (len >= hor) break;
         }
         plan = cands[best];
         planIdx = 0;
         planStart = frameOf(pl);
     }
     inline void stopAuto(char const* msg, bool ok) {
-        autoOn = false; recording = false; plan.clear();
+        autoOn = false; recording = false; plan.clear(); prefix.clear(); prefixIdx = 0; replayUntil = 0;
         Notification::create(msg, ok ? NotificationIcon::Success : NotificationIcon::Error)->show();
     }
     inline void startAuto() {
@@ -271,11 +312,53 @@ namespace Bot {
         macro.clear(); macroName.clear(); idx = 0; lastFrame = -1;
         playing = false; recording = true; autoOn = true;
         curDown = false; plan.clear(); planIdx = 0; planStart = -100000;
+        autoDeaths = 0; prefix.clear(); prefixIdx = 0; replayUntil = 0;
         if (!pl->m_isPracticeMode) pl->togglePracticeMode(true);
         if (auto pause = CCDirector::get()->getRunningScene()->getChildByType<PauseLayer>(0))
             pause->onResume(nullptr);
         pl->resetLevel();
         Notification::create("Auto Macro started. Do not touch the screen.", NotificationIcon::Info)->show();
+    }
+    // Se llama cada vez que el nivel se reinicia con Auto Macro activo
+    inline void onAutoReset() {
+        curDown = false; plan.clear(); planIdx = 0; planStart = -100000; prefixIdx = 0;
+    }
+    // Murio de verdad: vuelve unos frames atras y reintenta con busqueda mas profunda
+    inline void onAutoDeath(PlayLayer* pl) {
+        autoDeaths++;
+        if (autoDeaths > MAX_AUTO_DEATHS) {
+            stopAuto("Auto Macro failed: too many deaths.", false);
+            return;
+        }
+        int d = frameOf(pl);
+        int back = 90 + 45 * autoDeaths;
+        replayUntil = std::max(0, d - back);
+        prefix.clear();
+        for (auto& a : macro) if (a.frame < replayUntil) prefix.push_back(a);
+        prefixIdx = 0;
+        auto msg = fmt::format("Auto Macro retry {}/{}", autoDeaths, MAX_AUTO_DEATHS);
+        Notification::create(msg, NotificationIcon::Info)->show();
+    }
+    // Un paso de Auto Macro, justo antes de que el juego avance
+    inline void autoStep(PlayLayer* pl) {
+        int f = frameOf(pl);
+        // 1) repetir la parte segura grabada antes de la muerte
+        while (prefixIdx < prefix.size() && prefix[prefixIdx].frame <= f) {
+            auto a = prefix[prefixIdx++];
+            if (a.button == 1 && a.p1) curDown = a.down;
+            pl->handleButton(a.down, a.button, a.p1);
+            if (a.down) clickSound();
+        }
+        if (f < replayUntil) return;
+        // 2) planear y ejecutar clicks
+        if (f < planStart || f >= planStart + replanEvery())
+            replan(pl);
+        while (planIdx < plan.size() && planStart + plan[planIdx].off <= f) {
+            curDown = plan[planIdx].down;
+            pl->handleButton(curDown, 1, true);
+            if (curDown) clickSound();
+            planIdx++;
+        }
     }
 }
 
@@ -325,12 +408,77 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
     }
 };
 
+// Icono de reloj dibujado a mano (no depende de ningun sprite del juego)
+static CCNode* makeClockIcon() {
+    auto box = CCNode::create();
+    box->setContentSize({24.f, 24.f});
+    box->setAnchorPoint({.5f, .5f});
+    auto d = CCDrawNode::create();
+    ccColor4F white = {1.f, 1.f, 1.f, 1.f};
+    ccColor4F face = {.22f, .70f, .08f, 1.f};
+    d->drawDot({12.f, 12.f}, 11.f, white);
+    d->drawDot({12.f, 12.f}, 9.2f, face);
+    d->drawSegment({12.f, 12.f}, {12.f, 18.5f}, .9f, white);
+    d->drawSegment({12.f, 12.f}, {16.5f, 12.f}, .9f, white);
+    d->drawDot({12.f, 12.f}, 1.3f, white);
+    box->addChild(d);
+    return box;
+}
+
 class $modify(BotPlayLayer, PlayLayer) {
+    struct Fields { std::string lastClock; };
+
+    // Boton de reloj (arriba a la derecha): activa/desactiva el speedhack
+    void ensureClock() {
+        if (!m_uiLayer) return;
+        auto menu = m_uiLayer->getChildByID("bot-clock-menu"_spr);
+        if (!menu) {
+            auto spr = CircleButtonSprite::create(makeClockIcon(), CircleBaseColor::Green, CircleBaseSize::Small);
+            auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(BotPlayLayer::onClock));
+            btn->setID("bot-clock-btn"_spr);
+            auto lbl = CCLabelBMFont::create("0.50x", "bigFont.fnt");
+            lbl->setScale(.35f);
+            lbl->setID("bot-clock-lbl"_spr);
+            lbl->setPosition({spr->getContentSize().width / 2, -5.f});
+            btn->addChild(lbl);
+            auto m = CCMenu::create();
+            m->setPosition({0.f, 0.f});
+            m->setID("bot-clock-menu"_spr);
+            m->addChild(btn);
+            auto win = CCDirector::get()->getWinSize();
+            btn->setPosition({win.width - 64.f, win.height - 28.f});
+            m_uiLayer->addChild(m, 100);
+            menu = m;
+        }
+        bool show = (Bot::recording && !Bot::autoOn) || Bot::speedOn;
+        menu->setVisible(show);
+        if (!show) return;
+        auto btn = menu->getChildByID("bot-clock-btn"_spr);
+        if (!btn) return;
+        auto lbl = typeinfo_cast<CCLabelBMFont*>(btn->getChildByID("bot-clock-lbl"_spr));
+        if (!lbl) return;
+        std::string txt = Bot::speedOn ? fmt::format("{:.2f}x", Bot::speedValue()) : std::string("OFF");
+        if (txt != m_fields->lastClock) {
+            m_fields->lastClock = txt;
+            lbl->setString(txt.c_str());
+        }
+        lbl->setColor(Bot::speedOn ? ccColor3B{90, 255, 90} : ccColor3B{200, 200, 200});
+    }
+    void onClock(CCObject*) {
+        Bot::speedOn = !Bot::speedOn;
+        auto msg = Bot::speedOn
+            ? fmt::format("Speedhack ON ({:.2f}x)", Bot::speedValue())
+            : std::string("Speedhack OFF");
+        Notification::create(msg, NotificationIcon::Info, .8f)->show();
+    }
+
     // Punto rojo y marca de agua: se crean y actualizan en cada frame
     void postUpdate(float dt) {
         PlayLayer::postUpdate(dt);
         if (Bot::simulating) return;
         bool active = Bot::botActive();
+
+        this->ensureClock();
 
         auto dot = this->getChildByID("cheat-dot"_spr);
         if (!dot) {
@@ -362,22 +510,18 @@ class $modify(BotPlayLayer, PlayLayer) {
         wm->setVisible(active && Bot::setB("watermark"));
     }
     void update(float dt) {
-        if (Bot::autoOn && !Bot::simulating) {
-            int f = Bot::frameOf(this);
-            if (f < Bot::planStart || f >= Bot::planStart + Bot::REPLAN_EVERY)
-                Bot::replan(this);
-            while (Bot::planIdx < Bot::plan.size() && Bot::planStart + Bot::plan[Bot::planIdx].off <= f) {
-                Bot::curDown = Bot::plan[Bot::planIdx].down;
-                this->handleButton(Bot::curDown, 1, true);
-                if (Bot::curDown) Bot::clickSound();
-                Bot::planIdx++;
-            }
-        }
+        if (Bot::autoOn && !Bot::simulating && m_player1 && !m_player1->m_isDead)
+            Bot::autoStep(this);
+        // Speedhack: solo acelera/frena el juego, no los menus
+        if (!Bot::simulating && Bot::speedActive())
+            dt *= static_cast<float>(Bot::speedValue());
         PlayLayer::update(dt);
     }
     void destroyPlayer(PlayerObject* player, GameObject* object) {
         if (Bot::simulating) { Bot::simDied = true; return; }
-        if (Bot::autoOn) Bot::stopAuto("Auto Macro failed: the player died.", false);
+        // Noclip: ignora todo menos el anti-cheat spike del juego
+        if (Bot::noclip && object != m_anticheatSpike) return;
+        if (Bot::autoOn && player && !player->m_isDead) Bot::onAutoDeath(this);
         PlayLayer::destroyPlayer(player, object);
     }
     void levelComplete() {
@@ -398,14 +542,15 @@ class $modify(BotPlayLayer, PlayLayer) {
     void resetLevel() {
         if (Bot::forcedTest) { m_isTestMode = false; Bot::forcedTest = false; }
         Bot::completedWithBot = false;
+        if (Bot::autoOn) Bot::onAutoReset();
         PlayLayer::resetLevel();
     }
     void onQuit() {
         if (Bot::forcedTest) { m_isTestMode = false; Bot::forcedTest = false; }
         Bot::recording = false;
-        Bot::playing = false;
         Bot::autoOn = false;
         Bot::lastFrame = -1;
+        // Play se queda activado a proposito (v1.4.0)
         PlayLayer::onQuit();
     }
 };
@@ -425,7 +570,7 @@ static void fitLabel(CCLabelBMFont* l, float maxW, float maxScale) {
         l->setScale(maxW / l->getContentSize().width);
 }
 
-// Mensaje final: reemplaza el texto blanco ("Not bad!") y NO se puede desactivar
+// Mensaje final: reemplaza el texto del nivel completado y NO se puede desactivar
 class $modify(BotEnd, EndLevelLayer) {
     struct Fields { int n = 0; bool found = false; };
 
@@ -439,11 +584,16 @@ class $modify(BotEnd, EndLevelLayer) {
         m_fields->n++;
         auto msg = Bot::endMessage();
         CCLabelBMFont* target = nullptr;
+        float bestY = -1e9f;
         if (m_mainLayer) {
             for (auto child : CCArrayExt<CCNode*>(m_mainLayer->getChildren())) {
-                if (auto l = typeinfo_cast<CCLabelBMFont*>(child)) {
-                    if (std::string(l->getFntFile()) == "bigFont.fnt") { target = l; break; }
-                }
+                auto l = typeinfo_cast<CCLabelBMFont*>(child);
+                if (!l || std::string(l->getFntFile()) != "bigFont.fnt") continue;
+                // El mensaje no lleva numeros ni ':' (las estadisticas si). Se elige el mas alto.
+                std::string s = l->getString();
+                if (s.find(':') != std::string::npos) continue;
+                if (std::any_of(s.begin(), s.end(), [](unsigned char c){ return std::isdigit(c) != 0; })) continue;
+                if (l->getPositionY() > bestY) { bestY = l->getPositionY(); target = l; }
             }
         }
         if (target) {
@@ -505,29 +655,36 @@ static bool importAny(fs::path const& path, std::string& outName) {
     return false;
 }
 
-// Abre el selector de archivos del sistema
+// Abre el selector de archivos del sistema (API de Geode 6: async + Future)
 static void pickMacroFile() {
-    static EventListener<Task<geode::Result<fs::path>>> s_listener;
-    s_listener.bind([](Task<geode::Result<fs::path>>::Event* ev) {
-        if (ev->isCancelled()) return;
-        auto v = ev->getValue();
-        if (!v) return;
-        if (!v->isOk()) {
-            Notification::create("Could not open the file", NotificationIcon::Error)->show();
-            return;
-        }
-        std::string name;
-        if (importAny(v->unwrap(), name)) {
-            Bot::saveOwn(name);
-            FLAlertLayer::create("Macro Bot",
-                ("Macro \"" + name + "\" loaded. Now enable Play.").c_str(), "OK")->show();
-        } else {
-            FLAlertLayer::create("Macro Bot", "That file is not a valid macro.", "OK")->show();
-        }
-    });
     geode::utils::file::FilePickOptions opts;
-    opts.filters.push_back({"Macro files", {"*.macro", "*.json"}});
-    s_listener.setFilter(geode::utils::file::pick(geode::utils::file::PickMode::OpenFile, opts));
+#ifndef GEODE_IS_ANDROID
+    // En Android el filtro por extension puede esconder los archivos, asi que ahi no se usa
+    opts.filters.push_back(geode::utils::file::FilePickOptions::Filter {
+        .description = "Macro files",
+        .files = { "*.macro", "*.json" },
+    });
+#endif
+    geode::async::spawn(
+        geode::utils::file::pick(geode::utils::file::PickMode::OpenFile, std::move(opts)),
+        [](geode::utils::file::PickResult result) {
+            if (!result.isOk()) {
+                FLAlertLayer::create("Macro Bot", "Could not open the file picker.", "OK")->show();
+                return;
+            }
+            auto picked = std::move(result).unwrap();
+            if (!picked.has_value()) return; // cancelado
+            fs::path path = fs::path(picked->string());
+            std::string name;
+            if (importAny(path, name)) {
+                Bot::saveOwn(name);
+                FLAlertLayer::create("Macro Bot",
+                    ("Macro \"" + name + "\" loaded. Now enable Play.").c_str(), "OK")->show();
+            } else {
+                FLAlertLayer::create("Macro Bot", "That file is not a valid macro.", "OK")->show();
+            }
+        }
+    );
 }
 
 // Base de todos los menus: aplica el tema elegido en los ajustes
@@ -730,33 +887,47 @@ public:
     }
 };
 
-// Menu principal al estilo xdBot
+// Menu principal al estilo xdBot. El panel derecho tiene 2 paginas: Hacks y Settings.
 class BotPopup : public BotBase {
 protected:
-    CCMenuItemToggler* addTog(SEL_MenuHandler h, bool on, CCPoint p, float sc = .6f) {
+    std::vector<CCNode*> m_pg[2];
+    int m_curPage = 0;
+    CCLabelBMFont* m_speedLbl = nullptr;
+
+    template <typename T>
+    T* reg(int pg, T* n) {
+        if (pg >= 0) m_pg[pg].push_back(n);
+        return n;
+    }
+    CCMenuItemToggler* addTog(SEL_MenuHandler h, bool on, CCPoint p, float sc = .6f, int pg = -1) {
         auto t = CCMenuItemToggler::createWithStandardSprites(this, h, sc);
         t->toggle(on);
         t->setPosition(p);
         m_buttonMenu->addChild(t);
-        return t;
+        return reg(pg, t);
     }
-    CCLabelBMFont* addLabel(char const* text, char const* font, CCPoint p, float scale, bool left = false) {
+    CCLabelBMFont* addLabel(char const* text, char const* font, CCPoint p, float scale, bool left = false, int pg = -1) {
         auto l = CCLabelBMFont::create(text, font);
         l->setScale(scale);
         if (left) l->setAnchorPoint({0.f, .5f});
         l->setPosition(p);
         m_mainLayer->addChild(l);
-        return l;
+        return reg(pg, l);
     }
-    void addBtn(ButtonSprite* spr, SEL_MenuHandler h, CCPoint p) {
+    CCMenuItemSpriteExtra* addBtn(CCNode* spr, SEL_MenuHandler h, CCPoint p, int pg = -1) {
         auto b = CCMenuItemSpriteExtra::create(spr, this, h);
         b->setPosition(p);
         m_buttonMenu->addChild(b);
+        return reg(pg, b);
     }
     void addPanel(float w, float h, CCPoint p) {
         auto pn = makePanel(w, h);
         pn->setPosition(p);
         m_mainLayer->addChild(pn);
+    }
+    void showPage() {
+        for (int i = 0; i < 2; i++)
+            for (auto n : m_pg[i]) n->setVisible(i == m_curPage);
     }
 
     bool init() {
@@ -764,31 +935,63 @@ protected:
         if (!initBase(W, H, "Macro Bot")) return false;
 
         // ---- Panel Macro (arriba izquierda) ----
-        addPanel(200.f, 128.f, {115.f, 160.f});
-        addLabel("Macro", "goldFont.fnt", {115.f, 206.f}, .6f);
+        addPanel(200.f, 120.f, {115.f, 166.f});
+        addLabel("Macro", "goldFont.fnt", {115.f, 213.f}, .55f);
         std::string act = "Actions: " + std::to_string(Bot::macro.size());
-        addLabel(act.c_str(), "bigFont.fnt", {28.f, 206.f}, .28f, true);
+        addLabel(act.c_str(), "bigFont.fnt", {115.f, 199.f}, .27f);
 
-        addTog(menu_selector(BotPopup::onRecordTog), Bot::recording, {72.f, 178.f}, .75f);
-        addTog(menu_selector(BotPopup::onPlay), Bot::playing, {158.f, 178.f}, .75f);
-        addLabel("Record", "bigFont.fnt", {72.f, 152.f}, .32f);
-        addLabel("Play", "bigFont.fnt", {158.f, 152.f}, .32f);
+        addTog(menu_selector(BotPopup::onRecordTog), Bot::recording, {72.f, 174.f}, .75f);
+        addTog(menu_selector(BotPopup::onPlay), Bot::playing, {158.f, 174.f}, .75f);
+        addLabel("Record", "bigFont.fnt", {72.f, 150.f}, .32f);
+        addLabel("Play", "bigFont.fnt", {158.f, 150.f}, .32f);
 
-        addBtn(mkSpr("Save",   54, "GJ_button_01.png", 26.f, .55f), menu_selector(BotPopup::onSave),   {45.f, 120.f});
-        addBtn(mkSpr("Load",   54, "GJ_button_01.png", 26.f, .55f), menu_selector(BotPopup::onLoad),   {115.f, 120.f});
-        addBtn(mkSpr("Delete", 54, "GJ_button_06.png", 26.f, .55f), menu_selector(BotPopup::onDelete), {185.f, 120.f});
+        addBtn(mkSpr("Save",   70, "GJ_button_01.png", 26.f, .75f), menu_selector(BotPopup::onSave),   {45.f, 121.f});
+        addBtn(mkSpr("Load",   70, "GJ_button_01.png", 26.f, .75f), menu_selector(BotPopup::onLoad),   {115.f, 121.f});
+        addBtn(mkSpr("Delete", 70, "GJ_button_06.png", 26.f, .75f), menu_selector(BotPopup::onDelete), {185.f, 121.f});
 
         // ---- Panel Tools (abajo izquierda) ----
-        addPanel(200.f, 92.f, {115.f, 62.f});
-        addLabel("Tools", "goldFont.fnt", {115.f, 96.f}, .55f);
-        addBtn(mkSpr(Bot::autoOn ? "Stop Auto" : "Auto Macro", 120, "GJ_button_02.png", 26.f, .6f),
-               menu_selector(BotPopup::onAuto), {115.f, 70.f});
-        addBtn(mkSpr("Import file", 120, "GJ_button_01.png", 26.f, .6f),
-               menu_selector(BotPopup::onImport), {115.f, 36.f});
+        addPanel(200.f, 80.f, {115.f, 58.f});
+        addLabel("Tools", "goldFont.fnt", {115.f, 88.f}, .5f);
+        addBtn(mkSpr(Bot::autoOn ? "Stop Auto" : "Auto Macro", 150, "GJ_button_02.png", 26.f, .75f),
+               menu_selector(BotPopup::onAuto), {115.f, 62.f});
+        addBtn(mkSpr("Import file", 150, "GJ_button_01.png", 26.f, .75f),
+               menu_selector(BotPopup::onImport), {115.f, 34.f});
 
-        // ---- Panel Settings (derecha) ----
-        addPanel(195.f, 226.f, {328.f, 131.f});
-        addLabel("Settings", "goldFont.fnt", {328.f, 228.f}, .6f);
+        // ---- Panel derecho: paginas ----
+        addPanel(195.f, 208.f, {328.f, 122.f});
+
+        // flechas para cambiar de pagina
+        CCNode* la = frameIcon("GJ_arrow_01_001.png", .5f);
+        if (!la) la = mkSpr("<", 30, "GJ_button_04.png", 24.f, .6f);
+        CCNode* ra = nullptr;
+        if (CCSpriteFrameCache::get()->spriteFrameByName("GJ_arrow_01_001.png")) {
+            auto s = CCSprite::createWithSpriteFrameName("GJ_arrow_01_001.png");
+            s->setFlipX(true); s->setScale(.5f);
+            ra = s;
+        } else ra = mkSpr(">", 30, "GJ_button_04.png", 24.f, .6f);
+        addBtn(la, menu_selector(BotPopup::onPageFlip), {248.f, 212.f});
+        addBtn(ra, menu_selector(BotPopup::onPageFlip), {408.f, 212.f});
+
+        // -- Pagina 0: Hacks --
+        addLabel("Hacks", "goldFont.fnt", {328.f, 212.f}, .6f, false, 0);
+
+        addLabel("Noclip", "bigFont.fnt", {244.f, 180.f}, .36f, true, 0);
+        addTog(menu_selector(BotPopup::onNoclip), Bot::noclip, {408.f, 180.f}, .6f, 0);
+
+        addLabel("Speedhack", "bigFont.fnt", {244.f, 148.f}, .36f, true, 0);
+        addTog(menu_selector(BotPopup::onSpeedTog), Bot::speedOn, {408.f, 148.f}, .6f, 0);
+
+        addLabel("Speed", "bigFont.fnt", {244.f, 116.f}, .36f, true, 0);
+        m_speedLbl = addLabel(fmt::format("{:.2f}x", Bot::speedValue()).c_str(), "bigFont.fnt", {322.f, 116.f}, .36f, false, 0);
+        addBtn(mkSpr("-", 30, "GJ_button_04.png", 26.f, .7f), menu_selector(BotPopup::onSpeedMinus), {366.f, 116.f}, 0);
+        addBtn(mkSpr("+", 30, "GJ_button_04.png", 26.f, .7f), menu_selector(BotPopup::onSpeedPlus),  {402.f, 116.f}, 0);
+
+        auto tip = addLabel("Tap the clock (top right) while recording", "bigFont.fnt", {328.f, 84.f}, .26f, false, 0);
+        fitLabel(tip, 175.f, .26f);
+        tip->setOpacity(170);
+
+        // -- Pagina 1: Settings --
+        addLabel("Settings", "goldFont.fnt", {328.f, 212.f}, .6f, false, 1);
         struct Row { char const* text; char const* key; };
         Row rows[] = {
             {"Auto Safe Mode", "auto-safe-mode"},
@@ -796,24 +999,37 @@ protected:
             {"Watermark", "watermark"},
             {"Click Sounds", "click-sounds"},
         };
-        float y = 198.f;
+        float y = 180.f;
         for (auto& r : rows) {
-            addLabel(r.text, "bigFont.fnt", {244.f, y}, .33f, true);
-            auto t = addTog(menu_selector(BotPopup::onSetting), Bot::setB(r.key), {408.f, y}, .55f);
+            addLabel(r.text, "bigFont.fnt", {244.f, y}, .33f, true, 1);
+            auto t = addTog(menu_selector(BotPopup::onSetting), Bot::setB(r.key), {408.f, y}, .55f, 1);
             t->setUserObject("key", CCString::create(r.key));
             y -= 32.f;
         }
-        addBtn(mkSpr("More Settings", 130, "GJ_button_04.png", 26.f, .55f),
-               menu_selector(BotPopup::onMoreSettings), {328.f, 36.f});
+        addBtn(mkSpr("More Settings", 150, "GJ_button_04.png", 26.f, .7f),
+               menu_selector(BotPopup::onMoreSettings), {328.f, 52.f}, 1);
 
-        // Estado actual abajo del panel de settings
+        // Estado actual (se ve en las dos paginas)
         std::string mode = Bot::autoOn ? "Auto Macro" : Bot::recording ? "Recording" : Bot::playing ? "Playing" : "Idle";
         std::string nm = !Bot::macroName.empty() ? Bot::macroName : (Bot::macro.empty() ? "none" : "unsaved");
         std::string st = nm + " | " + mode;
-        auto stLbl = addLabel(st.c_str(), "bigFont.fnt", {328.f, 66.f}, .3f);
+        auto stLbl = addLabel(st.c_str(), "bigFont.fnt", {328.f, 30.f}, .3f);
         fitLabel(stLbl, 175.f, .3f);
+
+        showPage();
         return true;
     }
+
+    void onPageFlip(CCObject*) { m_curPage = 1 - m_curPage; showPage(); }
+    void onNoclip(CCObject* s) { Bot::noclip = !static_cast<CCMenuItemToggler*>(s)->isToggled(); }
+    void onSpeedTog(CCObject* s) { Bot::speedOn = !static_cast<CCMenuItemToggler*>(s)->isToggled(); }
+    void changeSpeed(double delta) {
+        double v = std::clamp(std::round((Bot::speedValue() + delta) * 100.0) / 100.0, 0.05, 2.0);
+        Mod::get()->setSettingValue<double>("speed-value", v);
+        m_speedLbl->setString(fmt::format("{:.2f}x", v).c_str());
+    }
+    void onSpeedMinus(CCObject*) { changeSpeed(-0.05); }
+    void onSpeedPlus(CCObject*) { changeSpeed(0.05); }
 
     void onRecordTog(CCObject* s) {
         bool on = !static_cast<CCMenuItemToggler*>(s)->isToggled();
@@ -866,7 +1082,8 @@ protected:
         Ref<BotPopup> self = this;
         geode::createQuickPopup("Auto Macro (experimental)",
             "This feature searches for a safe path through the level and clicks automatically. "
-            "It is <cr>NOT 100% accurate</c>, it can fail, be very slow while generating, or even crash the game. "
+            "If it dies it goes back a bit and retries (up to 8 times). "
+            "It is <cr>NOT 100% accurate</c>, it can fail, be slow while generating, or even crash the game. "
             "Do you want to continue?",
             "Cancel", "Accept", [self](auto*, bool btn2) {
                 if (!btn2) return;
