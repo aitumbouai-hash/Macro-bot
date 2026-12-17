@@ -8,6 +8,12 @@
   "description": "Record, save, load and play macros from the pause menu (B button).",
   "tags": ["utility", "universal"],
   "settings": {
+    "auto-restart-play": {
+      "type": "bool",
+      "name": "Auto Restart",
+      "description": "Automatically restarts the level when enabling Play on a macro.",
+      "default": true
+    },
     "auto-safe-mode": {
       "type": "bool",
       "name": "Auto Safe Mode",
@@ -17,7 +23,7 @@
     "input-fixes": {
       "type": "bool",
       "name": "Input Fixes",
-      "description": "Corrects the player's position and speed at every recorded input while playing a macro (like xdBot's input fixes). More accurate playback.",
+      "description": "Corrects the player's position and speed starting from the first macro click while playing (like xdBot's input fixes). More accurate playback.",
       "default": true
     },
     "speed-value": {
