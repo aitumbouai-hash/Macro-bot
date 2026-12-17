@@ -21,7 +21,6 @@
 using namespace geode::prelude;
 namespace fs = std::filesystem;
 
-// Each input also stores player state (for "Input Fixes")
 struct Action {
     int frame; int button; bool down; bool p1;
     float x = 0.f, y = 0.f, rot = 0.f, yv = 0.f;
@@ -30,9 +29,8 @@ struct Action {
 struct Ev { int off; bool down; };
 struct ThemeInfo { char const* tex; bool tinted; ccColor3B color; };
 
-// ---- Minimal MessagePack reader (xdBot binary .gdr format) ----
 struct MP {
-    char t = 'n'; // n nil, b bool, i int, f float, s str, a array, m map
+    char t = 'n';
     long long i = 0;
     double f = 0.0;
     std::string s;
@@ -144,11 +142,9 @@ namespace Bot {
     inline bool forcedTest = false;
     inline std::string importError;
 
-    // Hacks
     inline bool noclip = false;
     inline bool speedOn = false;
 
-    // Auto Macro
     inline bool autoOn = false;
     inline bool simulating = false;
     inline bool simDied = false;
@@ -255,7 +251,6 @@ namespace Bot {
         return o;
     }
 
-    // Reads a native .macro file (with or without Input Fixes data)
     inline bool readMacroStream(std::istream& f, std::vector<Action>& m) {
         std::string line;
         while (std::getline(f, line)) {
@@ -445,7 +440,6 @@ namespace Bot {
         return true;
     }
 
-    // ---- Auto Macro ----
     inline void syncHold(PlayLayer* pl, bool wantDown) {
         bool held = false;
         if (pl->m_player1) {
@@ -569,7 +563,6 @@ namespace Bot {
     }
 }
 
-// ---------------- Game hooks ----------------
 class $modify(BotGJBGL, GJBaseGameLayer) {
     void handleButton(bool down, int button, bool p1) {
         if (Bot::simulating) { GJBaseGameLayer::handleButton(down, button, p1); return; }
@@ -614,7 +607,6 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
                 bool fixes = Bot::setBDef("input-fixes", true);
                 while (Bot::idx < Bot::macro.size() && Bot::macro[Bot::idx].frame <= f) {
                     auto& a = Bot::macro[Bot::idx++];
-                    // Input fixes activate starting from the first macro click to avoid early-level bugs
                     if (a.down) {
                         Bot::fixStarted = true;
                     }
@@ -629,9 +621,6 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
                     Bot::injecting = true;
                     this->handleButton(a.down, a.button, a.p1);
                     Bot::injecting = false;
-                    if (!Bot::fixStarted) {
-                        Bot::fixStarted = true;
-                    }
                     if (a.down) Bot::clickSound();
                 }
             }
@@ -786,7 +775,6 @@ class $modify(BotPlayLayer, PlayLayer) {
     }
 };
 
-// Auto Safe Mode: do not save percentage while the bot is active
 class $modify(BotLevel, GJGameLevel) {
     void savePercentage(int percent, bool isPracticeMode, int clicks, int attempts, bool isChkValid) {
         if (Bot::setB("auto-safe-mode") && (Bot::botActive() || Bot::completedWithBot)) return;
@@ -801,7 +789,6 @@ static void fitLabel(CCLabelBMFont* l, float maxW, float maxScale) {
         l->setScale(maxW / l->getContentSize().width);
 }
 
-// End message: replaces level completion text and cannot be disabled
 class $modify(BotEnd, EndLevelLayer) {
     struct Fields { int n = 0; bool found = false; };
 
@@ -842,7 +829,6 @@ class $modify(BotEnd, EndLevelLayer) {
     }
 };
 
-// ---------------- UI ----------------
 static ButtonSprite* mkSpr(char const* t, int w, char const* tex, float h = 30.f, float sc = .7f) {
     return ButtonSprite::create(t, w, true, "goldFont.fnt", tex, h, sc);
 }
@@ -854,13 +840,11 @@ static CCNode* frameIcon(char const* frame, float scale) {
     }
     return nullptr;
 }
-// Scales a node so its visible width is exactly `diameter` (keeps every icon the same size)
 static void fitTo(CCNode* n, float diameter) {
     float w = n->getContentSize().width;
     if (w > 0.f) n->setScale(diameter / w);
 }
 
-// GD-style trash button: round red button, dark outline, gloss and a white trash can
 static CCNode* makeTrashIcon() {
     const float R = 15.f;
     auto box = CCNode::create();
@@ -879,12 +863,10 @@ static CCNode* makeTrashIcon() {
     d->drawDot({R, R + 1.2f}, R - 3.2f, red);
     d->drawDot({R, R + 5.f}, R - 8.5f, gloss);
 
-    // lid and handle
     CCPoint lid[4] = {{7.5f, 19.f}, {22.5f, 19.f}, {22.5f, 21.4f}, {7.5f, 21.4f}};
     d->drawPolygon(lid, 4, white, .7f, edge);
     CCPoint handle[4] = {{12.f, 21.4f}, {18.f, 21.4f}, {18.f, 23.4f}, {12.f, 23.4f}};
     d->drawPolygon(handle, 4, white, .7f, edge);
-    // body with slots
     CCPoint body[4] = {{9.f, 7.f}, {21.f, 7.f}, {19.8f, 18.4f}, {10.2f, 18.4f}};
     d->drawPolygon(body, 4, white, .7f, edge);
     d->drawSegment({12.6f, 9.4f}, {12.6f, 16.2f}, .75f, red);
@@ -894,7 +876,6 @@ static CCNode* makeTrashIcon() {
     return box;
 }
 
-// GD-style folder icon (fallback drawn by hand)
 static CCNode* makeFolderIcon() {
     if (auto spr = frameIcon("gj_folderBtn_001.png", .68f)) return spr;
     const float S = 30.f;
@@ -915,7 +896,6 @@ static CCNode* makeFolderIcon() {
     box->addChild(d);
     return box;
 }
-// Folder as a round green GD button (like xdBot's folder button)
 static CCNode* makeFolderBtn() {
     if (CCSpriteFrameCache::get()->spriteFrameByName("folderIcon_001.png")) {
         auto ic = CCSprite::createWithSpriteFrameName("folderIcon_001.png");
@@ -925,7 +905,6 @@ static CCNode* makeFolderBtn() {
     return makeFolderIcon();
 }
 
-// GD-style gear icon (xdBot settings button style)
 static CCNode* makeGearIcon() {
     if (auto spr = frameIcon("GJ_optionsBtn_001.png", .52f)) return spr;
     const float S = 28.f;
@@ -1037,7 +1016,6 @@ static void pickMacroFile() {
     );
 }
 
-// Writes the exported macro file to exports/ and tries copying to Download/MacroBot
 static void exportMacroAndOpenPicker(std::string const& macroName, bool keepCoords) {
     std::ifstream in(Bot::dir() / (macroName + ".macro"));
     if (!in) {
@@ -1331,8 +1309,6 @@ protected:
         m_mainLayer->addChild(pn);
         return reg(pg, pn);
     }
-    // Places buttons in one row, centered on cx, using each button's REAL width.
-    // If the row is wider than maxW, every button is shrunk by the same factor.
     void addRow(std::vector<RowItem> items, float cx, float y, float gap, float maxW, int pg = -1) {
         float sumW = 0.f;
         for (auto& it : items) sumW += it.node->getContentSize().width * it.node->getScale();
@@ -1378,13 +1354,10 @@ protected:
         const float W = 456.f, H = 284.f;
         if (!initBase(W, H, "Macro Bot")) return false;
 
-        // Layout: left column (Macro + Tools cards), right column (Hacks/Settings card)
-        // and a footer strip (y = 22) with gear | status | trash.
-        const float LCX = 116.f;     // center of the left cards
-        const float LCW = 204.f;     // width of the left cards
-        const float RCX = 335.f;     // center of the right card
+        const float LCX = 116.f;
+        const float LCW = 204.f;
+        const float RCX = 335.f;
 
-        // ===== MACRO card (y 148..248) =====
         addPanel(LCW, 100.f, {LCX, 198.f}, -1, 95);
         std::string act = "ACTIONS: " + std::to_string(Bot::macro.size());
         auto actLbl = addLabel(act.c_str(), "bigFont.fnt", {26.f, 234.f}, .26f, true);
@@ -1405,7 +1378,6 @@ protected:
             {mkSpr("Load", 66, "GJ_button_01.png", 20.f, .46f), menu_selector(BotPopup::onLoad)},
         }, LCX, 164.f, 10.f, LCW - 20.f);
 
-        // ===== TOOLS card (y 44..140) =====
         addPanel(LCW, 96.f, {LCX, 92.f}, -1, 95);
         addLabel("TOOLS", "goldFont.fnt", {LCX, 127.f}, .48f);
 
@@ -1422,7 +1394,6 @@ protected:
             {mkSpr("Inputs", 54, "GJ_button_02.png", 20.f, .4f), menu_selector(BotPopup::onExportInputs)},
         }, LCX, 66.f, 8.f, LCW - 16.f);
 
-        // ===== Right card: Hacks / Settings (y 44..248) =====
         addPanel(214.f, 204.f, {RCX, 146.f}, -1, 95);
         m_dots = CCDrawNode::create();
         m_dots->setPosition({RCX, 213.f});
@@ -1430,7 +1401,6 @@ protected:
         addBtn(arrowSpr(false, .46f), menu_selector(BotPopup::onPageFlip), {250.f, 228.f});
         addBtn(arrowSpr(true,  .46f), menu_selector(BotPopup::onPageFlip), {420.f, 228.f});
 
-        // -- Page 0: Hacks --
         addLabel("HACKS", "goldFont.fnt", {RCX, 228.f}, .56f, false, 0);
 
         addPanel(190.f, 26.f, {RCX, 190.f}, 0, 65);
@@ -1453,7 +1423,6 @@ protected:
         fitLabel(tip, 188.f, .25f);
         tip->setOpacity(175);
 
-        // -- Page 1: Settings --
         addLabel("SETTINGS", "goldFont.fnt", {RCX, 228.f}, .56f, false, 1);
         struct Row { char const* text; char const* key; bool def; };
         Row rows[] = {
@@ -1476,7 +1445,6 @@ protected:
             {mkSpr("More Settings", 104, "GJ_button_04.png", 20.f, .44f), menu_selector(BotPopup::onMoreSettings)},
         }, RCX, 68.f, 0.f, 190.f, 1);
 
-        // ===== Footer (y = 22): gear | status | trash =====
         std::string mode = Bot::autoOn ? "Auto Macro" : Bot::recording ? "Recording" : Bot::playing ? "Playing" : "Idle";
         std::string nm = !Bot::macroName.empty() ? Bot::macroName : (Bot::macro.empty() ? "none" : "unsaved");
         std::string st = nm + " | " + mode;
