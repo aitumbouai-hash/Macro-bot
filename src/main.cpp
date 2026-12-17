@@ -130,6 +130,11 @@ struct MPReader {
     }
 };
 
+struct MacroEntry {
+    std::string displayName;
+    fs::path fullPath;
+};
+
 namespace Bot {
     inline std::vector<Action> macro;
     inline std::string macroName;
@@ -217,23 +222,6 @@ namespace Bot {
         std::error_code ec; fs::create_directories(d, ec);
         return d;
     }
-    inline fs::path exportDir() {
-        auto d = fs::path(Mod::get()->getSaveDir().string()) / "exports";
-        std::error_code ec; fs::create_directories(d, ec);
-        return d;
-    }
-    inline fs::path publicExportDir() {
-        auto d = fs::path("/storage/emulated/0/Download/MacroBot");
-        std::error_code ec; fs::create_directories(d, ec);
-        return d;
-    }
-    inline fs::path xdDir() {
-        return fs::path(Mod::get()->getSaveDir().string()).parent_path() / "zilko.xdbot" / "macros";
-    }
-    inline bool xdExists() {
-        std::error_code ec;
-        return fs::is_directory(xdDir(), ec);
-    }
     inline std::string clean(std::string n) {
         std::string o;
         for (char c : n) {
@@ -283,66 +271,50 @@ namespace Bot {
         fixStarted = false;
         macroName = name;
     }
-    inline bool writeMacroFile(fs::path const& outPath, std::vector<Action> const& list, bool keepCoords) {
+    inline bool writeCoordsMacroFile(fs::path const& outPath, std::vector<Action> const& list) {
         std::ofstream f(outPath);
         if (!f) return false;
         f << std::setprecision(9);
         for (auto const& a : list) {
-            if (keepCoords) {
-                f << a.frame << ' ' << a.button << ' ' << (a.down ? 1 : 0) << ' ' << (a.p1 ? 1 : 0) << ' '
-                  << a.x << ' ' << a.y << ' ' << a.rot << ' ' << a.yv << ' ' << (a.fix ? 1 : 0) << '\n';
-            } else {
-                f << a.frame << ' ' << a.button << ' ' << (a.down ? 1 : 0) << ' ' << (a.p1 ? 1 : 0) << ' '
-                  << 0.f << ' ' << 0.f << ' ' << 0.f << ' ' << 0.f << ' ' << 0 << '\n';
-            }
+            f << a.frame << ' ' << a.button << ' ' << (a.down ? 1 : 0) << ' ' << (a.p1 ? 1 : 0) << ' '
+              << a.x << ' ' << a.y << ' ' << a.rot << ' ' << a.yv << ' ' << (a.fix ? 1 : 0) << '\n';
         }
         return static_cast<bool>(f);
     }
-    inline bool saveOwn(std::string const& name) {
-        auto n = clean(name);
-        if (n.empty()) return false;
-        if (!writeMacroFile(dir() / (n + ".macro"), macro, true)) return false;
-        macroName = n;
-        return true;
-    }
-    inline bool removeOwn(std::string const& name) {
-        std::error_code ec;
-        return fs::remove(dir() / (name + ".macro"), ec);
-    }
-    inline bool exportXd(std::string const& name) {
-        if (!xdExists()) return false;
-        auto n = clean(name);
-        if (n.empty()) return false;
-        std::ofstream f(xdDir() / (n + ".gdr.json"));
+    inline bool writeXdInputsFile(fs::path const& outPath, std::string const& name, std::vector<Action> const& list) {
+        std::ofstream f(outPath);
         if (!f) return false;
-        int last = macro.empty() ? 0 : macro.back().frame;
+        int last = list.empty() ? 0 : list.back().frame;
         f << "{\"author\":\"\",\"botInfo\":{\"name\":\"Macro Bot\",\"version\":\"1.5.0\"},"
-          << "\"description\":\"\",\"duration\":" << (last / 240.0) << ",\"gameVersion\":2.2091,"
-          << "\"framerate\":240.0,\"inputs\":[";
-        for (size_t i = 0; i < macro.size(); i++) {
-            auto& a = macro[i];
+          << "\"description\":\"\",\"duration\":" << (last / static_cast<double>(BASE_TPS)) << ",\"gameVersion\":2.2091,"
+          << "\"framerate\":" << static_cast<double>(BASE_TPS) << ".0,\"inputs\":[";
+        for (size_t i = 0; i < list.size(); i++) {
+            auto const& a = list[i];
             if (i) f << ',';
             f << "{\"btn\":" << a.button << ",\"down\":" << (a.down ? "true" : "false")
               << ",\"frame\":" << a.frame << ",\"2p\":" << (a.p1 ? "false" : "true") << "}";
         }
-        f << "],\"levelInfo\":{\"id\":0,\"name\":\"" << jsonEscape(n) << "\"},"
+        f << "],\"levelInfo\":{\"id\":0,\"name\":\"" << jsonEscape(name) << "\"},"
           << "\"seed\":0,\"coins\":0,\"ldm\":false,\"version\":1}";
+        return static_cast<bool>(f);
+    }
+    inline bool saveWithCoords(std::string const& name) {
+        auto n = clean(name);
+        if (n.empty()) return false;
+        if (!writeCoordsMacroFile(dir() / (n + ".macro"), macro)) return false;
+        macroName = n;
         return true;
     }
-    inline bool load(std::string const& name) {
-        std::ifstream f(dir() / (name + ".macro"));
-        if (!f) return false;
-        std::vector<Action> m;
-        readMacroStream(f, m);
-        applyLoadedMacro(std::move(m), name);
+    inline bool saveInputsXd(std::string const& name) {
+        auto n = clean(name);
+        if (n.empty()) return false;
+        if (!writeXdInputsFile(dir() / (n + ".gdr.json"), n, macro)) return false;
+        macroName = n;
         return true;
     }
-    inline std::vector<std::string> list() {
-        std::vector<std::string> r; std::error_code ec;
-        for (auto& e : fs::directory_iterator(dir(), ec))
-            if (e.path().extension() == ".macro") r.push_back(e.path().stem().string());
-        std::sort(r.begin(), r.end());
-        return r;
+    inline bool removeEntry(fs::path const& p) {
+        std::error_code ec;
+        return fs::remove(p, ec);
     }
     inline bool readNum(std::string const& obj, std::string const& key, long long& out) {
         auto p = obj.find("\"" + key + "\"");
@@ -441,6 +413,43 @@ namespace Bot {
         if (outName.empty()) outName = "imported";
         outMacro = std::move(m);
         return true;
+    }
+
+    inline bool loadFromPath(fs::path const& p, std::vector<Action>& outMacro, std::string& outName) {
+        auto fn = p.filename().string();
+        std::string lower = fn;
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c){ return (char)std::tolower(c); });
+        if (lower.size() > 9 && lower.substr(lower.size() - 9) == ".gdr.json") {
+            return parseXdJson(p, outMacro, outName);
+        }
+        if (p.extension() == ".macro") {
+            std::ifstream f(p);
+            if (!f) return false;
+            if (!readMacroStream(f, outMacro)) return false;
+            outName = p.stem().string();
+            return true;
+        }
+        return false;
+    }
+
+    inline std::vector<MacroEntry> listEntries() {
+        std::vector<MacroEntry> r;
+        std::error_code ec;
+        for (auto& e : fs::directory_iterator(dir(), ec)) {
+            if (!e.is_regular_file(ec)) continue;
+            auto p = e.path();
+            auto fn = p.filename().string();
+            std::string lower = fn;
+            std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c){ return (char)std::tolower(c); });
+            if (p.extension() == ".macro") {
+                r.push_back({p.stem().string(), p});
+            } else if (lower.size() > 9 && lower.substr(lower.size() - 9) == ".gdr.json") {
+                std::string stem = fn.substr(0, fn.size() - 9);
+                r.push_back({stem + " [Inputs]", p});
+            }
+        }
+        std::sort(r.begin(), r.end(), [](auto& a, auto& b){ return a.displayName < b.displayName; });
+        return r;
     }
 
     inline void syncHold(PlayLayer* pl, bool wantDown) {
@@ -1039,35 +1048,6 @@ static CCNode* makeTrashIcon() {
     return box;
 }
 
-static CCNode* makeFolderIcon() {
-    if (auto spr = frameIcon("gj_folderBtn_001.png", .68f)) return spr;
-    const float S = 30.f;
-    auto box = CCNode::create();
-    box->setContentSize({S, S});
-    box->setAnchorPoint({.5f, .5f});
-    auto d = CCDrawNode::create();
-    ccColor4F outline = {0.06f, 0.06f, 0.08f, 1.f};
-    ccColor4F goldBack = {0.82f, 0.58f, 0.14f, 1.f};
-    ccColor4F goldFront = {0.98f, 0.78f, 0.24f, 1.f};
-
-    CCPoint tabPts[4] = {{4.f, 18.f}, {13.f, 18.f}, {15.5f, 22.f}, {4.f, 22.f}};
-    d->drawPolygon(tabPts, 4, goldBack, 1.2f, outline);
-    CCPoint backPts[4] = {{4.f, 6.f}, {26.f, 6.f}, {26.f, 19.f}, {4.f, 19.f}};
-    d->drawPolygon(backPts, 4, goldBack, 1.2f, outline);
-    CCPoint frontPts[4] = {{3.f, 6.f}, {27.f, 6.f}, {25.5f, 16.5f}, {4.5f, 16.5f}};
-    d->drawPolygon(frontPts, 4, goldFront, 1.2f, outline);
-    box->addChild(d);
-    return box;
-}
-static CCNode* makeFolderBtn() {
-    if (CCSpriteFrameCache::get()->spriteFrameByName("folderIcon_001.png")) {
-        auto ic = CCSprite::createWithSpriteFrameName("folderIcon_001.png");
-        ic->setScale(.7f);
-        return CircleButtonSprite::create(ic, CircleBaseColor::Green, CircleBaseSize::Small);
-    }
-    return makeFolderIcon();
-}
-
 static CCNode* makeGearIcon() {
     if (auto spr = frameIcon("GJ_optionsBtn_001.png", .52f)) return spr;
     const float S = 28.f;
@@ -1123,11 +1103,28 @@ static ParseStatus parseAnyMacro(fs::path const& path, std::vector<Action>& outM
     return ParseStatus::Invalid;
 }
 
-static void finalizeImportedMacro(std::vector<Action> m, std::string const& name) {
+static void applyOrWarnNoCoords(std::vector<Action> m, std::string const& name, bool saveCopy = false) {
+    if (!Bot::hasCoords(m)) {
+        auto sharedMacro = std::make_shared<std::vector<Action>>(std::move(m));
+        geode::createQuickPopup(
+            "Macro Bot",
+            "It looks like the file you imported only contains inputs and does not have coordinates that our macro uses. This could mean lower accuracy, which may cause deaths in some parts. Do you want to continue?",
+            "Cancel",
+            "Continue",
+            [sharedMacro, name, saveCopy](auto*, bool btn2) {
+                if (!btn2) return;
+                Bot::applyLoadedMacro(std::move(*sharedMacro), name);
+                if (saveCopy) Bot::saveWithCoords(name);
+                FLAlertLayer::create("Macro Bot",
+                    ("Macro \"" + name + "\" loaded. Now enable Play.").c_str(), "OK")->show();
+            }
+        );
+        return;
+    }
     Bot::applyLoadedMacro(std::move(m), name);
-    Bot::saveOwn(name);
+    if (saveCopy) Bot::saveWithCoords(name);
     FLAlertLayer::create("Macro Bot",
-        ("Macro \"" + name + "\" loaded and saved. Now enable Play.").c_str(), "OK")->show();
+        ("Macro \"" + name + "\" loaded. Now enable Play.").c_str(), "OK")->show();
 }
 
 static void pickMacroFile() {
@@ -1153,21 +1150,7 @@ static void pickMacroFile() {
             std::string name;
             ParseStatus st = parseAnyMacro(path, parsed, name);
             if (st == ParseStatus::Ok) {
-                if (!Bot::hasCoords(parsed)) {
-                    auto sharedMacro = std::make_shared<std::vector<Action>>(std::move(parsed));
-                    geode::createQuickPopup(
-                        "Macro Bot",
-                        "It looks like the file you imported only contains inputs and does not have coordinates that our macro uses. This could mean lower accuracy, which may cause deaths in some parts. Do you want to continue?",
-                        "Cancel",
-                        "Continue",
-                        [sharedMacro, name](auto*, bool btn2) {
-                            if (!btn2) return;
-                            finalizeImportedMacro(std::move(*sharedMacro), name);
-                        }
-                    );
-                } else {
-                    finalizeImportedMacro(std::move(parsed), name);
-                }
+                applyOrWarnNoCoords(std::move(parsed), name, true);
             } else if (st == ParseStatus::UnsupportedFormat) {
                 FLAlertLayer::create("Macro Bot", Bot::importError.c_str(), "OK")->show();
             } else if (!Bot::importError.empty()) {
@@ -1177,36 +1160,6 @@ static void pickMacroFile() {
             }
         }
     );
-}
-
-static void exportMacroAndOpenPicker(std::string const& macroName, bool keepCoords) {
-    std::ifstream in(Bot::dir() / (macroName + ".macro"));
-    if (!in) {
-        FLAlertLayer::create("Macro Bot", "Could not read the selected macro.", "OK")->show();
-        return;
-    }
-    std::vector<Action> list;
-    if (!Bot::readMacroStream(in, list)) {
-        FLAlertLayer::create("Macro Bot", "The selected macro is empty or invalid.", "OK")->show();
-        return;
-    }
-    std::string suffix = keepCoords ? "_coords.macro" : "_inputs.macro";
-    std::string fileName = Bot::clean(macroName) + suffix;
-    fs::path outPath = Bot::exportDir() / fileName;
-    if (!Bot::writeMacroFile(outPath, list, keepCoords)) {
-        FLAlertLayer::create("Macro Bot", "Could not create the exported file.", "OK")->show();
-        return;
-    }
-
-    std::error_code ec;
-    fs::path dlPath = Bot::publicExportDir() / fileName;
-    bool copiedToDownloads = fs::copy_file(outPath, dlPath, fs::copy_options::overwrite_existing, ec);
-
-    std::string msg = "Exported to:\n" + outPath.string();
-    if (copiedToDownloads) {
-        msg += "\n\nAlso copied to:\n" + dlPath.string();
-    }
-    FLAlertLayer::create("Macro Bot", msg.c_str(), "OK")->show();
 }
 
 class BotBase : public Popup {
@@ -1330,59 +1283,67 @@ protected:
     void onNext(CCObject*) { m_page++; rebuild(); }
 };
 
-class ExportSelectPopup : public ListPopup {
-    bool m_keepCoords = true;
-protected:
-    bool init(bool keepCoords) {
-        m_keepCoords = keepCoords;
-        for (auto& n : Bot::list()) m_items.push_back({n, n});
-        return initList(
-            keepCoords ? "Export Coords" : "Export Inputs",
-            keepCoords ? "Select a macro to export with coordinates" : "Select a macro to export inputs only",
-            "No saved macros",
-            keepCoords ? "GJ_button_01.png" : "GJ_button_02.png"
-        );
-    }
-    void onItem(std::string const& name) override {
-        exportMacroAndOpenPicker(name, m_keepCoords);
-    }
-public:
-    static ExportSelectPopup* create(bool keepCoords) {
-        auto r = new ExportSelectPopup();
-        if (r->init(keepCoords)) { r->autorelease(); return r; }
-        delete r; return nullptr;
-    }
-};
-
 class SavePopup : public BotBase {
     TextInput* m_input = nullptr;
 protected:
     bool init() {
-        if (!initBase(320.f, 170.f, "Save macro")) return false;
+        if (!initBase(330.f, 178.f, "Save macro")) return false;
         auto sz = m_mainLayer->getContentSize();
-        m_input = TextInput::create(240.f, "Macro name");
-        m_input->setPosition({sz.width / 2, sz.height / 2 + 14});
+        m_input = TextInput::create(250.f, "Macro name");
+        m_input->setPosition({sz.width / 2, sz.height / 2 + 20.f});
         m_input->setString(Bot::levelName());
         m_mainLayer->addChild(m_input);
-        auto cancel = CCMenuItemSpriteExtra::create(mkSpr("Cancel", 92, "GJ_button_06.png"), this, menu_selector(SavePopup::onCancel));
-        auto ok = CCMenuItemSpriteExtra::create(mkSpr("Save", 92, "GJ_button_01.png"), this, menu_selector(SavePopup::onSave));
-        cancel->setPosition({sz.width / 2 - 62, 34});
-        ok->setPosition({sz.width / 2 + 62, 34});
+
+        auto coordsBtn = CCMenuItemSpriteExtra::create(
+            mkSpr("Coords", 96, "GJ_button_01.png", 26.f, .52f),
+            this, menu_selector(SavePopup::onSaveCoords));
+        auto inputsBtn = CCMenuItemSpriteExtra::create(
+            mkSpr("Inputs", 96, "GJ_button_02.png", 26.f, .52f),
+            this, menu_selector(SavePopup::onSaveInputs));
+        auto cancel = CCMenuItemSpriteExtra::create(
+            mkSpr("Cancel", 86, "GJ_button_06.png", 22.f, .46f),
+            this, menu_selector(SavePopup::onCancel));
+
+        coordsBtn->setPosition({sz.width / 2 - 56.f, 54.f});
+        inputsBtn->setPosition({sz.width / 2 + 56.f, 54.f});
+        cancel->setPosition({sz.width / 2, 22.f});
+        m_buttonMenu->addChild(coordsBtn);
+        m_buttonMenu->addChild(inputsBtn);
         m_buttonMenu->addChild(cancel);
-        m_buttonMenu->addChild(ok);
+        return true;
+    }
+    bool validateBeforeSave(std::string& outName) {
+        if (Bot::macro.empty()) {
+            FLAlertLayer::create("Macro Bot", "Nothing recorded yet.", "OK")->show();
+            return false;
+        }
+        outName = std::string(m_input->getString());
+        if (Bot::clean(outName).empty()) {
+            FLAlertLayer::create("Macro Bot", "Invalid name.", "OK")->show();
+            return false;
+        }
         return true;
     }
     void onCancel(CCObject*) { this->onClose(nullptr); }
-    void onSave(CCObject*) {
-        if (Bot::macro.empty()) { FLAlertLayer::create("Macro Bot", "Nothing recorded yet.", "OK")->show(); return; }
-        std::string name = std::string(m_input->getString());
-        if (Bot::saveOwn(name)) {
+    void onSaveCoords(CCObject*) {
+        std::string name;
+        if (!validateBeforeSave(name)) return;
+        if (Bot::saveWithCoords(name)) {
             if (!Bot::autoOn) Bot::recording = false;
-            bool xd = Bot::exportXd(name);
-            Notification::create(xd ? "Macro saved, recording stopped (also in xdBot)" : "Macro saved, recording stopped",
-                                 NotificationIcon::Success)->show();
+            Notification::create("Saved with coords, recording stopped", NotificationIcon::Success)->show();
         } else {
-            FLAlertLayer::create("Macro Bot", "Invalid name or save error.", "OK")->show();
+            FLAlertLayer::create("Macro Bot", "Save error.", "OK")->show();
+        }
+        this->onClose(nullptr);
+    }
+    void onSaveInputs(CCObject*) {
+        std::string name;
+        if (!validateBeforeSave(name)) return;
+        if (Bot::saveInputsXd(name)) {
+            if (!Bot::autoOn) Bot::recording = false;
+            Notification::create("Saved as xdBot inputs in macros folder", NotificationIcon::Success)->show();
+        } else {
+            FLAlertLayer::create("Macro Bot", "Save error.", "OK")->show();
         }
         this->onClose(nullptr);
     }
@@ -1399,25 +1360,30 @@ class MacroListPopup : public ListPopup {
 protected:
     bool init(bool del) {
         m_delete = del;
-        for (auto& n : Bot::list()) m_items.push_back({n, n});
+        for (auto& e : Bot::listEntries()) m_items.push_back({e.displayName, e.fullPath.string()});
         return initList(del ? "Delete macro" : "Load macro",
                         del ? "Tap a macro to delete it" : "Tap a macro to load it",
                         "No saved macros",
                         del ? "GJ_button_06.png" : "GJ_button_01.png");
     }
-    void onItem(std::string const& name) override {
+    void onItem(std::string const& pathStr) override {
+        fs::path p(pathStr);
+        std::string label = p.stem().string();
         if (!m_delete) {
-            if (Bot::load(name))
-                FLAlertLayer::create("Macro Bot", "Macro loaded successfully. Now enable Play.", "OK")->show();
-            else
+            std::vector<Action> loaded;
+            std::string name;
+            if (Bot::loadFromPath(p, loaded, name)) {
+                applyOrWarnNoCoords(std::move(loaded), name, false);
+            } else {
                 FLAlertLayer::create("Macro Bot", "Could not load the macro.", "OK")->show();
+            }
             return;
         }
         Ref<MacroListPopup> self = this;
-        geode::createQuickPopup("Delete macro", "Delete \"" + name + "\"? This cannot be undone.",
-            "Cancel", "Delete", [self, name](auto*, bool btn2) {
+        geode::createQuickPopup("Delete macro", "Delete \"" + label + "\"? This cannot be undone.",
+            "Cancel", "Delete", [self, p](auto*, bool btn2) {
                 if (!btn2) return;
-                Bot::removeOwn(name);
+                Bot::removeEntry(p);
                 Notification::create("Macro deleted", NotificationIcon::Success)->show();
                 self->onClose(nullptr);
                 MacroListPopup::create(true)->show();
@@ -1548,15 +1514,7 @@ protected:
         addRow({
             {mkSpr(Bot::autoOn ? "Stop Auto" : "Auto Macro", 84, "GJ_button_02.png", 20.f, .42f), menu_selector(BotPopup::onAuto)},
             {mkSpr("Import File", 84, "GJ_button_01.png", 20.f, .42f), menu_selector(BotPopup::onImport)},
-        }, LCX, 101.f, 8.f, LCW - 16.f);
-
-        CCNode* folderBtn = makeFolderBtn();
-        fitTo(folderBtn, 28.f);
-        addRow({
-            {folderBtn, menu_selector(BotPopup::onExportCoords)},
-            {mkSpr("Coords", 54, "GJ_button_01.png", 20.f, .4f), menu_selector(BotPopup::onExportCoords)},
-            {mkSpr("Inputs", 54, "GJ_button_02.png", 20.f, .4f), menu_selector(BotPopup::onExportInputs)},
-        }, LCX, 66.f, 8.f, LCW - 16.f);
+        }, LCX, 88.f, 8.f, LCW - 16.f);
 
         addPanel(214.f, 204.f, {RCX, 146.f}, -1, 95);
         m_dots = CCDrawNode::create();
@@ -1639,8 +1597,7 @@ protected:
         FLAlertLayer::create("Macro Bot",
             "<cg>Record</c>: records your inputs (practice mode).\n"
             "<cg>Play</c>: replays the loaded macro.\n"
-            "<cg>Auto Restart</c>: restarts the level when enabling Play.\n"
-            "<cg>TPS</c>: adjusts physics tick rate in hacks.\n"
+            "<cg>Save</c>: save with Coords or xdBot Inputs.\n"
             "<cg>Auto Macro</c>: simulates routes with a progress bar and loads the macro.\n"
             "<cg>Import File</c>: .macro, .gdr (xdBot) and .gdr.json.",
             "OK")->show();
@@ -1726,8 +1683,6 @@ protected:
     void onLoad(CCObject*) { MacroListPopup::create(false)->show(); }
     void onDelete(CCObject*) { MacroListPopup::create(true)->show(); }
     void onImport(CCObject*) { pickMacroFile(); }
-    void onExportCoords(CCObject*) { ExportSelectPopup::create(true)->show(); }
-    void onExportInputs(CCObject*) { ExportSelectPopup::create(false)->show(); }
     void onMoreSettings(CCObject*) { geode::openSettingsPopup(Mod::get()); }
     void onAuto(CCObject*) {
         auto pl = PlayLayer::get();
