@@ -137,6 +137,7 @@ namespace Bot {
     inline bool recording = false;
     inline bool playing = false;
     inline bool injecting = false;
+    inline bool fixStarted = false;
     inline int lastFrame = -1;
     inline size_t idx = 0;
     inline bool completedWithBot = false;
@@ -175,7 +176,14 @@ namespace Bot {
         if (sch && std::abs(sch->getTimeScale() - 1.f) > 0.0001f) sch->setTimeScale(1.f);
     }
     inline bool botActive() { return recording || playing || autoOn || noclip || speedActive(); }
-    inline bool setB(char const* key) { return Mod::get()->getSettingValue<bool>(key); }
+    inline bool setB(char const* key) {
+        if (Mod::get()->hasSetting(key)) return Mod::get()->getSettingValue<bool>(key);
+        return false;
+    }
+    inline bool setBDef(char const* key, bool def) {
+        if (Mod::get()->hasSetting(key)) return Mod::get()->getSettingValue<bool>(key);
+        return def;
+    }
     inline void clickSound() {
         if (setB("click-sounds"))
             FMODAudioEngine::sharedEngine()->playEffect("playSound_01.ogg", 1.f, 0.f, 1.f);
@@ -274,6 +282,7 @@ namespace Bot {
         macro = std::move(m);
         idx = 0;
         lastFrame = -1;
+        fixStarted = false;
         macroName = name;
     }
     inline bool writeMacroFile(fs::path const& outPath, std::vector<Action> const& list, bool keepCoords) {
@@ -512,7 +521,7 @@ namespace Bot {
     inline void startAuto() {
         auto pl = PlayLayer::get();
         if (!pl) return;
-        macro.clear(); macroName.clear(); idx = 0; lastFrame = -1;
+        macro.clear(); macroName.clear(); idx = 0; lastFrame = -1; fixStarted = false;
         playing = false; recording = true; autoOn = true;
         curDown = false; plan.clear(); planIdx = 0; planStart = -100000;
         autoDeaths = 0; prefix.clear(); prefixIdx = 0; replayUntil = 0;
@@ -597,14 +606,19 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
                     GJBaseGameLayer::handleButton(false, 1, true);
                     GJBaseGameLayer::handleButton(false, 1, false);
                     Bot::injecting = false;
+                    Bot::fixStarted = false;
                     Bot::idx = std::lower_bound(Bot::macro.begin(), Bot::macro.end(), f,
                         [](Action const& a, int v){ return a.frame < v; }) - Bot::macro.begin();
                 }
                 Bot::lastFrame = f;
-                bool fixes = Bot::setB("input-fixes");
+                bool fixes = Bot::setBDef("input-fixes", true);
                 while (Bot::idx < Bot::macro.size() && Bot::macro[Bot::idx].frame <= f) {
                     auto& a = Bot::macro[Bot::idx++];
-                    if (fixes && a.fix) {
+                    // Input fixes activate starting from the first macro click to avoid early-level bugs
+                    if (a.down) {
+                        Bot::fixStarted = true;
+                    }
+                    if (fixes && a.fix && Bot::fixStarted) {
                         auto pl = a.p1 ? m_player1 : m_player2;
                         if (pl) {
                             pl->setPosition({a.x, a.y});
@@ -615,6 +629,9 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
                     Bot::injecting = true;
                     this->handleButton(a.down, a.button, a.p1);
                     Bot::injecting = false;
+                    if (!Bot::fixStarted) {
+                        Bot::fixStarted = true;
+                    }
                     if (a.down) Bot::clickSound();
                 }
             }
@@ -745,6 +762,7 @@ class $modify(BotPlayLayer, PlayLayer) {
     void resetLevel() {
         if (Bot::forcedTest) { m_isTestMode = false; Bot::forcedTest = false; }
         Bot::completedWithBot = false;
+        Bot::fixStarted = false;
         if (Bot::autoOn) Bot::onAutoReset();
         PlayLayer::resetLevel();
     }
@@ -761,6 +779,7 @@ class $modify(BotPlayLayer, PlayLayer) {
         Bot::recording = false;
         Bot::autoOn = false;
         Bot::lastFrame = -1;
+        Bot::fixStarted = false;
         Bot::speedOn = false;
         Bot::resetTimeScale();
         PlayLayer::onQuit();
@@ -1427,7 +1446,7 @@ protected:
 
         addPanel(190.f, 26.f, {RCX, 126.f}, 0, 65);
         addLabel("Input Fixes", "bigFont.fnt", {248.f, 126.f}, .31f, true, 0);
-        auto fixT = addTog(menu_selector(BotPopup::onSetting), Bot::setB("input-fixes"), {414.f, 126.f}, .54f, 0);
+        auto fixT = addTog(menu_selector(BotPopup::onSetting), Bot::setBDef("input-fixes", true), {414.f, 126.f}, .54f, 0);
         fixT->setUserObject("key", CCString::create("input-fixes"));
 
         auto tip = addLabel("Clock button (top right) toggles speed in a level", "bigFont.fnt", {RCX, 88.f}, .25f, false, 0);
@@ -1436,24 +1455,26 @@ protected:
 
         // -- Page 1: Settings --
         addLabel("SETTINGS", "goldFont.fnt", {RCX, 228.f}, .56f, false, 1);
-        struct Row { char const* text; char const* key; };
+        struct Row { char const* text; char const* key; bool def; };
         Row rows[] = {
-            {"Auto Safe Mode", "auto-safe-mode"},
-            {"Cheat Indicator", "cheat-indicator"},
-            {"Watermark", "watermark"},
-            {"Click Sounds", "click-sounds"},
+            {"Auto Restart", "auto-restart-play", true},
+            {"Auto Safe Mode", "auto-safe-mode", false},
+            {"Cheat Indicator", "cheat-indicator", false},
+            {"Watermark", "watermark", false},
+            {"Click Sounds", "click-sounds", false},
         };
-        float y = 190.f;
+        float y = 194.f;
         for (auto& r : rows) {
-            addPanel(190.f, 24.f, {RCX, y}, 1, 65);
-            addLabel(r.text, "bigFont.fnt", {248.f, y}, .30f, true, 1);
-            auto t = addTog(menu_selector(BotPopup::onSetting), Bot::setB(r.key), {414.f, y}, .52f, 1);
+            addPanel(190.f, 22.f, {RCX, y}, 1, 65);
+            auto lbl = addLabel(r.text, "bigFont.fnt", {248.f, y}, .28f, true, 1);
+            fitLabel(lbl, 140.f, .28f);
+            auto t = addTog(menu_selector(BotPopup::onSetting), Bot::setBDef(r.key, r.def), {414.f, y}, .48f, 1);
             t->setUserObject("key", CCString::create(r.key));
-            y -= 28.f;
+            y -= 24.f;
         }
         addRow({
             {mkSpr("More Settings", 104, "GJ_button_04.png", 20.f, .44f), menu_selector(BotPopup::onMoreSettings)},
-        }, RCX, 70.f, 0.f, 190.f, 1);
+        }, RCX, 68.f, 0.f, 190.f, 1);
 
         // ===== Footer (y = 22): gear | status | trash =====
         std::string mode = Bot::autoOn ? "Auto Macro" : Bot::recording ? "Recording" : Bot::playing ? "Playing" : "Idle";
@@ -1479,6 +1500,7 @@ protected:
         FLAlertLayer::create("Macro Bot",
             "<cg>Record</c>: records your inputs (practice mode).\n"
             "<cg>Play</c>: replays the loaded macro.\n"
+            "<cg>Auto Restart</c>: restarts the level when enabling Play.\n"
             "<cg>Save / Load</c>: manage your macros.\n"
             "<cg>Trash icon (bottom-right)</c>: delete saved macros.\n"
             "<cg>Folder icon</c>: export macros.\n"
@@ -1507,7 +1529,7 @@ protected:
         auto pl = PlayLayer::get();
         if (!pl) return;
         Bot::autoOn = false;
-        Bot::macro.clear(); Bot::macroName.clear(); Bot::idx = 0; Bot::lastFrame = -1;
+        Bot::macro.clear(); Bot::macroName.clear(); Bot::idx = 0; Bot::lastFrame = -1; Bot::fixStarted = false;
         Bot::playing = false;
         Bot::recording = true;
         if (!pl->m_isPracticeMode) pl->togglePracticeMode(true);
@@ -1526,12 +1548,28 @@ protected:
             return;
         }
         Bot::playing = on;
-        if (on) { Bot::recording = false; Bot::autoOn = false; Bot::idx = 0; Bot::lastFrame = -1; }
+        Bot::fixStarted = false;
+        if (on) {
+            Bot::recording = false;
+            Bot::autoOn = false;
+            Bot::idx = 0;
+            Bot::lastFrame = -1;
+            if (Bot::setBDef("auto-restart-play", true)) {
+                if (auto pl = PlayLayer::get()) {
+                    this->onClose(nullptr);
+                    if (auto pause = CCDirector::get()->getRunningScene()->getChildByType<PauseLayer>(0))
+                        pause->onResume(nullptr);
+                    pl->resetLevel();
+                }
+            }
+        }
     }
     void onSetting(CCObject* s) {
         auto t = static_cast<CCMenuItemToggler*>(s);
         auto key = static_cast<CCString*>(t->getUserObject("key"))->getCString();
-        Mod::get()->setSettingValue<bool>(key, !t->isToggled());
+        if (Mod::get()->hasSetting(key)) {
+            Mod::get()->setSettingValue<bool>(key, !t->isToggled());
+        }
     }
     void onSave(CCObject*) { SavePopup::create()->show(); }
     void onLoad(CCObject*) { MacroListPopup::create(false)->show(); }
