@@ -21,7 +21,7 @@
 using namespace geode::prelude;
 namespace fs = std::filesystem;
 
-// Cada input guarda ademas el estado del jugador (para "Input Fixes")
+// Each input also stores player state (for "Input Fixes")
 struct Action {
     int frame; int button; bool down; bool p1;
     float x = 0.f, y = 0.f, rot = 0.f, yv = 0.f;
@@ -30,7 +30,7 @@ struct Action {
 struct Ev { int off; bool down; };
 struct ThemeInfo { char const* tex; bool tinted; ccColor3B color; };
 
-// ---- Lector minimo de MessagePack (formato .gdr binario de xdBot) ----
+// ---- Minimal MessagePack reader (xdBot binary .gdr format) ----
 struct MP {
     char t = 'n'; // n nil, b bool, i int, f float, s str, a array, m map
     long long i = 0;
@@ -196,11 +196,11 @@ namespace Bot {
 
     inline ThemeInfo theme() {
         auto name = Mod::get()->getSettingValue<std::string>("theme");
-        if (name == "Dark")   return {"square02_001.png", true, {35, 35, 40}};
-        if (name == "Blue")   return {"square02_001.png", true, {30, 60, 130}};
-        if (name == "Purple") return {"square02_001.png", true, {70, 35, 115}};
-        if (name == "Red")    return {"square02_001.png", true, {120, 30, 35}};
-        if (name == "Green")  return {"square02_001.png", true, {30, 95, 50}};
+        if (name == "Dark")   return {"square02_001.png", true, {32, 35, 44}};
+        if (name == "Blue")   return {"square02_001.png", true, {24, 42, 78}};
+        if (name == "Purple") return {"square02_001.png", true, {58, 30, 96}};
+        if (name == "Red")    return {"square02_001.png", true, {96, 28, 34}};
+        if (name == "Green")  return {"square02_001.png", true, {26, 76, 46}};
         if (name == "Custom") return {"square02_001.png", true, Mod::get()->getSettingValue<ccColor3B>("custom-color")};
         return {"GJ_square01.png", false, {255, 255, 255}};
     }
@@ -212,6 +212,11 @@ namespace Bot {
     }
     inline fs::path exportDir() {
         auto d = fs::path(Mod::get()->getSaveDir().string()) / "exports";
+        std::error_code ec; fs::create_directories(d, ec);
+        return d;
+    }
+    inline fs::path publicExportDir() {
+        auto d = fs::path("/storage/emulated/0/Download/MacroBot");
         std::error_code ec; fs::create_directories(d, ec);
         return d;
     }
@@ -242,7 +247,7 @@ namespace Bot {
         return o;
     }
 
-    // Lee un .macro propio (con o sin datos de Input Fixes)
+    // Reads a native .macro file (with or without Input Fixes data)
     inline bool readMacroStream(std::istream& f, std::vector<Action>& m) {
         std::string line;
         while (std::getline(f, line)) {
@@ -555,7 +560,7 @@ namespace Bot {
     }
 }
 
-// ---------------- Hooks del juego ----------------
+// ---------------- Game hooks ----------------
 class $modify(BotGJBGL, GJBaseGameLayer) {
     void handleButton(bool down, int button, bool p1) {
         if (Bot::simulating) { GJBaseGameLayer::handleButton(down, button, p1); return; }
@@ -762,7 +767,7 @@ class $modify(BotPlayLayer, PlayLayer) {
     }
 };
 
-// Auto Safe Mode: no guardar porcentaje mientras el bot esta activo
+// Auto Safe Mode: do not save percentage while the bot is active
 class $modify(BotLevel, GJGameLevel) {
     void savePercentage(int percent, bool isPracticeMode, int clicks, int attempts, bool isChkValid) {
         if (Bot::setB("auto-safe-mode") && (Bot::botActive() || Bot::completedWithBot)) return;
@@ -777,7 +782,7 @@ static void fitLabel(CCLabelBMFont* l, float maxW, float maxScale) {
         l->setScale(maxW / l->getContentSize().width);
 }
 
-// Mensaje final: reemplaza el texto del nivel completado y NO se puede desactivar
+// End message: replaces level completion text and cannot be disabled
 class $modify(BotEnd, EndLevelLayer) {
     struct Fields { int n = 0; bool found = false; };
 
@@ -818,7 +823,7 @@ class $modify(BotEnd, EndLevelLayer) {
     }
 };
 
-// ---------------- Interfaz ----------------
+// ---------------- UI ----------------
 static ButtonSprite* mkSpr(char const* t, int w, char const* tex, float h = 30.f, float sc = .7f) {
     return ButtonSprite::create(t, w, true, "goldFont.fnt", tex, h, sc);
 }
@@ -839,7 +844,10 @@ static ParseStatus parseAnyMacro(fs::path const& path, std::vector<Action>& outM
     std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return (char)std::tolower(c); });
     if (ext == ".macro") {
         std::ifstream f(path);
-        if (!f) return ParseStatus::Invalid;
+        if (!f) {
+            Bot::importError = "Could not open the selected file (check storage access).";
+            return ParseStatus::Invalid;
+        }
         std::vector<Action> m;
         if (!Bot::readMacroStream(f, m)) return ParseStatus::Invalid;
         outName = Bot::clean(path.stem().string());
@@ -864,7 +872,7 @@ static void finalizeImportedMacro(std::vector<Action> m, std::string const& name
     Bot::applyLoadedMacro(std::move(m), name);
     Bot::saveOwn(name);
     FLAlertLayer::create("Macro Bot",
-        ("Macro \"" + name + "\" loaded. Now enable Play.").c_str(), "OK")->show();
+        ("Macro \"" + name + "\" loaded and saved. Now enable Play.").c_str(), "OK")->show();
 }
 
 static void pickMacroFile() {
@@ -879,7 +887,8 @@ static void pickMacroFile() {
         geode::utils::file::pick(geode::utils::file::PickMode::OpenFile, std::move(opts)),
         [](geode::utils::file::PickResult result) {
             if (!result.isOk()) {
-                FLAlertLayer::create("Macro Bot", "Could not open the file picker.", "OK")->show();
+                FLAlertLayer::create("Macro Bot",
+                    "Could not read the selected file from the picker.", "OK")->show();
                 return;
             }
             auto picked = std::move(result).unwrap();
@@ -906,6 +915,8 @@ static void pickMacroFile() {
                 }
             } else if (st == ParseStatus::UnsupportedFormat) {
                 FLAlertLayer::create("Macro Bot", Bot::importError.c_str(), "OK")->show();
+            } else if (!Bot::importError.empty()) {
+                FLAlertLayer::create("Macro Bot", Bot::importError.c_str(), "OK")->show();
             } else {
                 FLAlertLayer::create("Macro Bot", "That file is not a valid macro.", "OK")->show();
             }
@@ -913,7 +924,7 @@ static void pickMacroFile() {
     );
 }
 
-// Genera el archivo exportado (con o sin coordenadas) y abre el selector de archivos
+// Writes the exported macro file to exports/ and tries copying to Download/MacroBot
 static void exportMacroAndOpenPicker(std::string const& macroName, bool keepCoords) {
     std::ifstream in(Bot::dir() / (macroName + ".macro"));
     if (!in) {
@@ -926,34 +937,22 @@ static void exportMacroAndOpenPicker(std::string const& macroName, bool keepCoor
         return;
     }
     std::string suffix = keepCoords ? "_coords.macro" : "_inputs.macro";
-    fs::path outPath = Bot::exportDir() / (Bot::clean(macroName) + suffix);
+    std::string fileName = Bot::clean(macroName) + suffix;
+    fs::path outPath = Bot::exportDir() / fileName;
     if (!Bot::writeMacroFile(outPath, list, keepCoords)) {
         FLAlertLayer::create("Macro Bot", "Could not create the exported file.", "OK")->show();
         return;
     }
 
-    geode::utils::file::FilePickOptions opts;
-#ifndef GEODE_IS_ANDROID
-    opts.filters.push_back(geode::utils::file::FilePickOptions::Filter {
-        .description = "Macro files",
-        .files = { "*.macro" },
-    });
-#endif
-    geode::async::spawn(
-        geode::utils::file::pick(geode::utils::file::PickMode::OpenFile, std::move(opts)),
-        [outPath, keepCoords](geode::utils::file::PickResult result) {
-            if (!result.isOk()) {
-                FLAlertLayer::create("Macro Bot",
-                    ("Exported to:\n" + outPath.string()).c_str(), "OK")->show();
-                return;
-            }
-            auto picked = std::move(result).unwrap();
-            if (!picked.has_value()) return;
-            Notification::create(
-                keepCoords ? "Coords macro ready to share" : "Inputs-only macro ready to share",
-                NotificationIcon::Success)->show();
-        }
-    );
+    std::error_code ec;
+    fs::path dlPath = Bot::publicExportDir() / fileName;
+    bool copiedToDownloads = fs::copy_file(outPath, dlPath, fs::copy_options::overwrite_existing, ec);
+
+    std::string msg = "Exported to:\n" + outPath.string();
+    if (copiedToDownloads) {
+        msg += "\n\nAlso copied to:\n" + dlPath.string();
+    }
+    FLAlertLayer::create("Macro Bot", msg.c_str(), "OK")->show();
 }
 
 class BotBase : public Popup {
@@ -965,11 +964,11 @@ protected:
         this->setTitle(title);
         return true;
     }
-    static CCNode* makePanel(float w, float h) {
+    static CCNode* makePanel(float w, float h, GLubyte opacity = 92) {
         auto p = CCScale9Sprite::create("square02_001.png", {0, 0, 80, 80});
         p->setContentSize({w, h});
-        p->setColor({0, 0, 0});
-        p->setOpacity(100);
+        p->setColor({10, 12, 18});
+        p->setOpacity(opacity);
         return p;
     }
 };
@@ -1001,8 +1000,8 @@ protected:
         if (!initBase(LW, m_H, title)) return false;
 
         auto h = CCLabelBMFont::create(hint, "bigFont.fnt");
-        h->setScale(.35f);
-        h->setOpacity(190);
+        h->setScale(.34f);
+        h->setOpacity(195);
         h->setPosition({LW / 2, m_H - 42.f});
         m_mainLayer->addChild(h);
 
@@ -1048,14 +1047,14 @@ protected:
             size_t k = static_cast<size_t>(m_page) * PER_PAGE + i;
             if (k >= m_items.size()) break;
             int r = i / COLS, c = i % COLS;
-            auto spr = mkSpr(" ", 160, m_tex, 30.f, .6f);
+            auto spr = mkSpr(" ", 164, m_tex, 30.f, .6f);
             float cw = spr->getContentSize().width;
             auto lbl = CCLabelBMFont::create(m_items[k].first.c_str(), "bigFont.fnt");
-            fitLabel(lbl, cw - 20.f, .45f);
+            fitLabel(lbl, cw - 22.f, .44f);
             lbl->setPosition({cw / 2, spr->getContentSize().height / 2 + 1.f});
             spr->addChild(lbl);
             auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(ListPopup::onRowBtn));
-            float x = LW / 2 + (c == 0 ? -1.f : 1.f) * (cw / 2 + 6.f);
+            float x = LW / 2 + (c == 0 ? -1.f : 1.f) * (cw / 2 + 7.f);
             float y = m_H - 66.f - 34.f * r;
             btn->setPosition({x, y});
             btn->setUserObject("value", CCString::create(m_items[k].second));
@@ -1111,10 +1110,10 @@ protected:
         m_input->setPosition({sz.width / 2, sz.height / 2 + 14});
         m_input->setString(Bot::levelName());
         m_mainLayer->addChild(m_input);
-        auto cancel = CCMenuItemSpriteExtra::create(mkSpr("Cancel", 90, "GJ_button_06.png"), this, menu_selector(SavePopup::onCancel));
-        auto ok = CCMenuItemSpriteExtra::create(mkSpr("Save", 90, "GJ_button_01.png"), this, menu_selector(SavePopup::onSave));
-        cancel->setPosition({sz.width / 2 - 60, 34});
-        ok->setPosition({sz.width / 2 + 60, 34});
+        auto cancel = CCMenuItemSpriteExtra::create(mkSpr("Cancel", 92, "GJ_button_06.png"), this, menu_selector(SavePopup::onCancel));
+        auto ok = CCMenuItemSpriteExtra::create(mkSpr("Save", 92, "GJ_button_01.png"), this, menu_selector(SavePopup::onSave));
+        cancel->setPosition({sz.width / 2 - 62, 34});
+        ok->setPosition({sz.width / 2 + 62, 34});
         m_buttonMenu->addChild(cancel);
         m_buttonMenu->addChild(ok);
         return true;
@@ -1211,13 +1210,13 @@ protected:
         m_buttonMenu->addChild(b);
         return reg(pg, b);
     }
-    CCNode* addPanel(float w, float h, CCPoint p, int pg = -1) {
-        auto pn = makePanel(w, h);
+    CCNode* addPanel(float w, float h, CCPoint p, int pg = -1, GLubyte opacity = 90) {
+        auto pn = makePanel(w, h, opacity);
         pn->setPosition(p);
         m_mainLayer->addChild(pn);
         return reg(pg, pn);
     }
-    CCNode* arrowSpr(bool flip, float sc = .5f) {
+    CCNode* arrowSpr(bool flip, float sc = .48f) {
         if (CCSpriteFrameCache::get()->spriteFrameByName("GJ_arrow_01_001.png")) {
             auto s = CCSprite::createWithSpriteFrameName("GJ_arrow_01_001.png");
             s->setFlipX(flip);
@@ -1229,8 +1228,8 @@ protected:
     void drawDots() {
         m_dots->clear();
         for (int i = 0; i < 2; i++) {
-            m_dots->drawDot({(i - 0.5f) * 14.f, 0.f}, 2.5f,
-                i == m_curPage ? ccc4f(1.f, 1.f, 1.f, 1.f) : ccc4f(.45f, .45f, .45f, 1.f));
+            m_dots->drawDot({(i - 0.5f) * 14.f, 0.f}, 2.6f,
+                i == m_curPage ? ccc4f(1.f, .86f, .25f, 1.f) : ccc4f(.55f, .58f, .65f, .85f));
         }
     }
     void showPage() {
@@ -1240,65 +1239,81 @@ protected:
     }
 
     bool init() {
-        const float W = 440.f, H = 262.f;
+        const float W = 456.f, H = 268.f;
         if (!initBase(W, H, "Macro Bot")) return false;
 
-        addPanel(200.f, 110.f, {115.f, 171.f});
-        addLabel("Macro", "goldFont.fnt", {115.f, 213.f}, .55f);
+        // Left column: Macro card + Tools card with clean breathing room
+        addPanel(204.f, 112.f, {118.f, 174.f}, -1, 95);
         std::string act = "Actions: " + std::to_string(Bot::macro.size());
-        addLabel(act.c_str(), "bigFont.fnt", {26.f, 213.f}, .27f, true);
-        CCNode* infoSpr = frameIcon("GJ_infoIcon_001.png", .6f);
+        auto actLbl = addLabel(act.c_str(), "bigFont.fnt", {26.f, 217.f}, .26f, true);
+        fitLabel(actLbl, 68.f, .26f);
+        addLabel("MACRO", "goldFont.fnt", {118.f, 217.f}, .54f);
+
+        CCNode* infoSpr = frameIcon("GJ_infoIcon_001.png", .56f);
         if (!infoSpr) infoSpr = mkSpr("?", 22, "GJ_button_04.png", 18.f, .5f);
-        addBtn(infoSpr, menu_selector(BotPopup::onInfo), {200.f, 213.f});
+        addBtn(infoSpr, menu_selector(BotPopup::onInfo), {206.f, 217.f});
 
-        addTog(menu_selector(BotPopup::onRecordTog), Bot::recording, {72.f, 183.f}, .85f);
-        addTog(menu_selector(BotPopup::onPlay), Bot::playing, {158.f, 183.f}, .85f);
-        addLabel("Record", "bigFont.fnt", {72.f, 159.f}, .29f);
-        addLabel("Play", "bigFont.fnt", {158.f, 159.f}, .29f);
+        addTog(menu_selector(BotPopup::onRecordTog), Bot::recording, {74.f, 185.f}, .84f);
+        addTog(menu_selector(BotPopup::onPlay), Bot::playing, {162.f, 185.f}, .84f);
+        addLabel("RECORD", "bigFont.fnt", {74.f, 160.f}, .27f);
+        addLabel("PLAY", "bigFont.fnt", {162.f, 160.f}, .27f);
 
-        addBtn(mkSpr("Save",   46, "GJ_button_01.png", 17.f, .48f), menu_selector(BotPopup::onSave),   {55.f, 132.f});
-        addBtn(mkSpr("Load",   46, "GJ_button_01.png", 17.f, .48f), menu_selector(BotPopup::onLoad),   {115.f, 132.f});
-        addBtn(mkSpr("Delete", 46, "GJ_button_06.png", 17.f, .48f), menu_selector(BotPopup::onDelete), {175.f, 132.f});
+        addBtn(mkSpr("Save",   52, "GJ_button_01.png", 18.f, .46f), menu_selector(BotPopup::onSave),   {56.f,  133.f});
+        addBtn(mkSpr("Load",   52, "GJ_button_01.png", 18.f, .46f), menu_selector(BotPopup::onLoad),   {118.f, 133.f});
+        addBtn(mkSpr("Delete", 52, "GJ_button_06.png", 18.f, .46f), menu_selector(BotPopup::onDelete), {180.f, 133.f});
 
-        addPanel(200.f, 96.f, {115.f, 62.f});
-        addLabel("Tools", "goldFont.fnt", {115.f, 99.f}, .48f);
-        addBtn(mkSpr(Bot::autoOn ? "Stop Auto" : "Auto Macro", 90, "GJ_button_02.png", 16.f, .46f),
-               menu_selector(BotPopup::onAuto), {68.f, 76.f});
-        addBtn(mkSpr("Import file", 90, "GJ_button_01.png", 16.f, .46f),
-               menu_selector(BotPopup::onImport), {162.f, 76.f});
-        addBtn(mkSpr("Export Coords", 90, "GJ_button_01.png", 16.f, .45f),
-               menu_selector(BotPopup::onExportCoords), {68.f, 44.f});
-        addBtn(mkSpr("Export Inputs", 90, "GJ_button_02.png", 16.f, .45f),
-               menu_selector(BotPopup::onExportInputs), {162.f, 44.f});
+        addPanel(204.f, 102.f, {118.f, 61.f}, -1, 95);
+        addLabel("TOOLS", "goldFont.fnt", {118.f, 99.f}, .48f);
 
-        addPanel(195.f, 208.f, {328.f, 122.f});
+        auto autoSpr = mkSpr(Bot::autoOn ? "Stop Auto" : "Auto Macro", 92, "GJ_button_02.png", 18.f, .43f);
+        fitLabel(static_cast<CCLabelBMFont*>(autoSpr->getChildren()->objectAtIndex(0)), 80.f, .43f);
+        addBtn(autoSpr, menu_selector(BotPopup::onAuto), {69.f, 76.f});
+
+        auto impSpr = mkSpr("Import File", 92, "GJ_button_01.png", 18.f, .43f);
+        fitLabel(static_cast<CCLabelBMFont*>(impSpr->getChildren()->objectAtIndex(0)), 80.f, .43f);
+        addBtn(impSpr, menu_selector(BotPopup::onImport), {167.f, 76.f});
+
+        auto expCSpr = mkSpr("Export Coords", 92, "GJ_button_01.png", 18.f, .41f);
+        fitLabel(static_cast<CCLabelBMFont*>(expCSpr->getChildren()->objectAtIndex(0)), 82.f, .41f);
+        addBtn(expCSpr, menu_selector(BotPopup::onExportCoords), {69.f, 42.f});
+
+        auto expISpr = mkSpr("Export Inputs", 92, "GJ_button_02.png", 18.f, .41f);
+        fitLabel(static_cast<CCLabelBMFont*>(expISpr->getChildren()->objectAtIndex(0)), 82.f, .41f);
+        addBtn(expISpr, menu_selector(BotPopup::onExportInputs), {167.f, 42.f});
+
+        // Right column: Clean unified card with page switcher & status strip
+        addPanel(212.f, 218.f, {337.f, 117.f}, -1, 95);
         m_dots = CCDrawNode::create();
-        m_dots->setPosition({328.f, 198.f});
+        m_dots->setPosition({337.f, 199.f});
         m_mainLayer->addChild(m_dots);
-        addBtn(arrowSpr(false), menu_selector(BotPopup::onPageFlip), {222.f, 122.f});
-        addBtn(arrowSpr(true),  menu_selector(BotPopup::onPageFlip), {434.f, 122.f});
+        addBtn(arrowSpr(false, .46f), menu_selector(BotPopup::onPageFlip), {242.f, 212.f});
+        addBtn(arrowSpr(true,  .46f), menu_selector(BotPopup::onPageFlip), {432.f, 212.f});
 
-        addLabel("Hacks", "goldFont.fnt", {328.f, 212.f}, .6f, false, 0);
+        // Page 0: Hacks
+        addLabel("HACKS", "goldFont.fnt", {337.f, 212.f}, .56f, false, 0);
 
-        addLabel("Speedhack", "bigFont.fnt", {240.f, 172.f}, .32f, true, 0);
-        addPanel(40.f, 18.f, {352.f, 172.f}, 0);
-        m_speedLbl = addLabel(fmt::format("{:.2f}", Bot::speedValue()).c_str(), "bigFont.fnt", {352.f, 172.f}, .32f, false, 0);
-        addBtn(arrowSpr(false, .35f), menu_selector(BotPopup::onSpeedMinus), {326.f, 172.f}, 0);
-        addBtn(arrowSpr(true, .35f),  menu_selector(BotPopup::onSpeedPlus),  {378.f, 172.f}, 0);
-        addTog(menu_selector(BotPopup::onSpeedTog), Bot::speedOn, {408.f, 172.f}, .55f, 0);
+        addPanel(196.f, 26.f, {337.f, 173.f}, 0, 65);
+        addLabel("Speedhack", "bigFont.fnt", {248.f, 173.f}, .31f, true, 0);
+        m_speedLbl = addLabel(fmt::format("{:.2f}", Bot::speedValue()).c_str(), "bigFont.fnt", {356.f, 173.f}, .31f, false, 0);
+        addBtn(arrowSpr(false, .32f), menu_selector(BotPopup::onSpeedMinus), {331.f, 173.f}, 0);
+        addBtn(arrowSpr(true,  .32f), menu_selector(BotPopup::onSpeedPlus),  {381.f, 173.f}, 0);
+        addTog(menu_selector(BotPopup::onSpeedTog), Bot::speedOn, {417.f, 173.f}, .54f, 0);
 
-        addLabel("Noclip", "bigFont.fnt", {240.f, 140.f}, .32f, true, 0);
-        addTog(menu_selector(BotPopup::onNoclip), Bot::noclip, {408.f, 140.f}, .55f, 0);
+        addPanel(196.f, 26.f, {337.f, 141.f}, 0, 65);
+        addLabel("Noclip", "bigFont.fnt", {248.f, 141.f}, .31f, true, 0);
+        addTog(menu_selector(BotPopup::onNoclip), Bot::noclip, {417.f, 141.f}, .54f, 0);
 
-        addLabel("Input Fixes", "bigFont.fnt", {240.f, 108.f}, .32f, true, 0);
-        auto fixT = addTog(menu_selector(BotPopup::onSetting), Bot::setB("input-fixes"), {408.f, 108.f}, .55f, 0);
+        addPanel(196.f, 26.f, {337.f, 109.f}, 0, 65);
+        addLabel("Input Fixes", "bigFont.fnt", {248.f, 109.f}, .31f, true, 0);
+        auto fixT = addTog(menu_selector(BotPopup::onSetting), Bot::setB("input-fixes"), {417.f, 109.f}, .54f, 0);
         fixT->setUserObject("key", CCString::create("input-fixes"));
 
-        auto tip = addLabel("Clock button (top right) toggles speed in a level", "bigFont.fnt", {328.f, 70.f}, .26f, false, 0);
-        fitLabel(tip, 175.f, .26f);
-        tip->setOpacity(170);
+        auto tip = addLabel("Clock button (top right) toggles speed in a level", "bigFont.fnt", {337.f, 72.f}, .25f, false, 0);
+        fitLabel(tip, 192.f, .25f);
+        tip->setOpacity(175);
 
-        addLabel("Settings", "goldFont.fnt", {328.f, 212.f}, .6f, false, 1);
+        // Page 1: Settings
+        addLabel("SETTINGS", "goldFont.fnt", {337.f, 212.f}, .56f, false, 1);
         struct Row { char const* text; char const* key; };
         Row rows[] = {
             {"Auto Safe Mode", "auto-safe-mode"},
@@ -1306,21 +1321,24 @@ protected:
             {"Watermark", "watermark"},
             {"Click Sounds", "click-sounds"},
         };
-        float y = 172.f;
+        float y = 175.f;
         for (auto& r : rows) {
-            addLabel(r.text, "bigFont.fnt", {240.f, y}, .32f, true, 1);
-            auto t = addTog(menu_selector(BotPopup::onSetting), Bot::setB(r.key), {408.f, y}, .55f, 1);
+            addPanel(196.f, 24.f, {337.f, y}, 1, 65);
+            addLabel(r.text, "bigFont.fnt", {248.f, y}, .30f, true, 1);
+            auto t = addTog(menu_selector(BotPopup::onSetting), Bot::setB(r.key), {417.f, y}, .52f, 1);
             t->setUserObject("key", CCString::create(r.key));
-            y -= 32.f;
+            y -= 28.f;
         }
-        addBtn(mkSpr("More Settings", 100, "GJ_button_04.png", 18.f, .5f),
-               menu_selector(BotPopup::onMoreSettings), {328.f, 52.f}, 1);
+        addBtn(mkSpr("More Settings", 112, "GJ_button_04.png", 18.f, .46f),
+               menu_selector(BotPopup::onMoreSettings), {337.f, 56.f}, 1);
 
+        // Clean status footer inside right card
+        addPanel(196.f, 18.f, {337.f, 24.f}, -1, 80);
         std::string mode = Bot::autoOn ? "Auto Macro" : Bot::recording ? "Recording" : Bot::playing ? "Playing" : "Idle";
         std::string nm = !Bot::macroName.empty() ? Bot::macroName : (Bot::macro.empty() ? "none" : "unsaved");
         std::string st = nm + " | " + mode;
-        auto stLbl = addLabel(st.c_str(), "bigFont.fnt", {328.f, 28.f}, .28f);
-        fitLabel(stLbl, 175.f, .28f);
+        auto stLbl = addLabel(st.c_str(), "bigFont.fnt", {337.f, 24.f}, .27f);
+        fitLabel(stLbl, 184.f, .27f);
 
         showPage();
         return true;
@@ -1331,7 +1349,7 @@ protected:
             "<cg>Record</c>: records your inputs (practice mode).\n"
             "<cg>Play</c>: replays the loaded macro.\n"
             "<cg>Save / Load / Delete</c>: manage your macros.\n"
-            "<cg>Import file</c>: .macro, .gdr (xdBot) and .gdr.json.\n"
+            "<cg>Import File</c>: .macro, .gdr (xdBot) and .gdr.json.\n"
             "<cg>Export Coords / Inputs</c>: export a macro with or without coordinates.\n"
             "Leaving a level stops the recording but keeps your inputs.",
             "OK")->show();
