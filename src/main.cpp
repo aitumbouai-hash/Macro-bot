@@ -913,7 +913,7 @@ static void pickMacroFile() {
     );
 }
 
-// Genera el archivo exportado (con o sin coordenadas) y abre el selector apuntando al archivo/carpeta
+// Genera el archivo exportado (con o sin coordenadas) y abre el selector de archivos
 static void exportMacroAndOpenPicker(std::string const& macroName, bool keepCoords) {
     std::ifstream in(Bot::dir() / (macroName + ".macro"));
     if (!in) {
@@ -933,7 +933,6 @@ static void exportMacroAndOpenPicker(std::string const& macroName, bool keepCoor
     }
 
     geode::utils::file::FilePickOptions opts;
-    opts.defaultPath = outPath;
 #ifndef GEODE_IS_ANDROID
     opts.filters.push_back(geode::utils::file::FilePickOptions::Filter {
         .description = "Macro files",
