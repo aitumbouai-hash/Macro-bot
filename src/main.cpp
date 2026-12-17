@@ -836,6 +836,76 @@ static CCNode* frameIcon(char const* frame, float scale) {
     return nullptr;
 }
 
+// GD-style trash can icon for bottom-right corner
+static CCNode* makeTrashIcon() {
+    const float S = 28.f;
+    auto box = CCNode::create();
+    box->setContentSize({S, S});
+    box->setAnchorPoint({.5f, .5f});
+    auto d = CCDrawNode::create();
+    ccColor4F outline = {0.06f, 0.06f, 0.08f, 1.f};
+    ccColor4F metal = {0.82f, 0.85f, 0.90f, 1.f};
+    ccColor4F inner = {0.20f, 0.22f, 0.27f, 1.f};
+
+    CCPoint bodyPts[4] = {{8.f, 5.f}, {20.f, 5.f}, {21.f, 18.f}, {7.f, 18.f}};
+    d->drawPolygon(bodyPts, 4, metal, 1.2f, outline);
+    d->drawSegment({11.5f, 7.5f}, {11.5f, 15.5f}, 1.1f, inner);
+    d->drawSegment({14.f, 7.5f}, {14.f, 15.5f}, 1.1f, inner);
+    d->drawSegment({16.5f, 7.5f}, {16.5f, 15.5f}, 1.1f, inner);
+    CCPoint lidPts[4] = {{6.f, 19.f}, {22.f, 19.f}, {21.f, 21.5f}, {7.f, 21.5f}};
+    d->drawPolygon(lidPts, 4, metal, 1.1f, outline);
+    CCPoint topPts[4] = {{11.5f, 21.5f}, {16.5f, 21.5f}, {16.5f, 23.8f}, {11.5f, 23.8f}};
+    d->drawPolygon(topPts, 4, metal, 1.0f, outline);
+    box->addChild(d);
+    return box;
+}
+
+// GD-style folder icon (xdBot export / files style)
+static CCNode* makeFolderIcon() {
+    if (auto spr = frameIcon("gj_folderBtn_001.png", .68f)) return spr;
+    const float S = 30.f;
+    auto box = CCNode::create();
+    box->setContentSize({S, S});
+    box->setAnchorPoint({.5f, .5f});
+    auto d = CCDrawNode::create();
+    ccColor4F outline = {0.06f, 0.06f, 0.08f, 1.f};
+    ccColor4F goldBack = {0.82f, 0.58f, 0.14f, 1.f};
+    ccColor4F goldFront = {0.98f, 0.78f, 0.24f, 1.f};
+
+    CCPoint tabPts[4] = {{4.f, 18.f}, {13.f, 18.f}, {15.5f, 22.f}, {4.f, 22.f}};
+    d->drawPolygon(tabPts, 4, goldBack, 1.2f, outline);
+    CCPoint backPts[4] = {{4.f, 6.f}, {26.f, 6.f}, {26.f, 19.f}, {4.f, 19.f}};
+    d->drawPolygon(backPts, 4, goldBack, 1.2f, outline);
+    CCPoint frontPts[4] = {{3.f, 6.f}, {27.f, 6.f}, {25.5f, 16.5f}, {4.5f, 16.5f}};
+    d->drawPolygon(frontPts, 4, goldFront, 1.2f, outline);
+    box->addChild(d);
+    return box;
+}
+
+// GD-style gear icon (xdBot settings button style)
+static CCNode* makeGearIcon() {
+    if (auto spr = frameIcon("GJ_optionsBtn_001.png", .52f)) return spr;
+    const float S = 28.f;
+    auto box = CCNode::create();
+    box->setContentSize({S, S});
+    box->setAnchorPoint({.5f, .5f});
+    auto d = CCDrawNode::create();
+    ccColor4F outline = {0.06f, 0.06f, 0.08f, 1.f};
+    ccColor4F gearCol = {0.72f, 0.86f, 0.24f, 1.f};
+    CCPoint c = {S / 2.f, S / 2.f};
+    for (int i = 0; i < 8; i++) {
+        float ang = i * 3.14159265f / 4.f;
+        CCPoint tip = {c.x + std::cos(ang) * 10.5f, c.y + std::sin(ang) * 10.5f};
+        d->drawDot(tip, 3.2f, outline);
+        d->drawDot(tip, 2.1f, gearCol);
+    }
+    d->drawDot(c, 7.8f, outline);
+    d->drawDot(c, 6.3f, gearCol);
+    d->drawDot(c, 3.2f, outline);
+    box->addChild(d);
+    return box;
+}
+
 enum class ParseStatus { Ok, UnsupportedFormat, Invalid };
 
 static ParseStatus parseAnyMacro(fs::path const& path, std::vector<Action>& outMacro, std::string& outName) {
@@ -1210,7 +1280,7 @@ protected:
         m_buttonMenu->addChild(b);
         return reg(pg, b);
     }
-    CCNode* addPanel(float w, float h, CCPoint p, int pg = -1, GLubyte opacity = 90) {
+    CCNode* addPanel(float w, float h, CCPoint p, int pg = -1, GLubyte opacity = 92) {
         auto pn = makePanel(w, h, opacity);
         pn->setPosition(p);
         m_mainLayer->addChild(pn);
@@ -1242,7 +1312,7 @@ protected:
         const float W = 456.f, H = 268.f;
         if (!initBase(W, H, "Macro Bot")) return false;
 
-        // Left column: Macro card + Tools card with clean breathing room
+        // Left column: Macro card + Tools card
         addPanel(204.f, 112.f, {118.f, 174.f}, -1, 95);
         std::string act = "Actions: " + std::to_string(Bot::macro.size());
         auto actLbl = addLabel(act.c_str(), "bigFont.fnt", {26.f, 217.f}, .26f, true);
@@ -1258,9 +1328,9 @@ protected:
         addLabel("RECORD", "bigFont.fnt", {74.f, 160.f}, .27f);
         addLabel("PLAY", "bigFont.fnt", {162.f, 160.f}, .27f);
 
-        addBtn(mkSpr("Save",   52, "GJ_button_01.png", 18.f, .46f), menu_selector(BotPopup::onSave),   {56.f,  133.f});
-        addBtn(mkSpr("Load",   52, "GJ_button_01.png", 18.f, .46f), menu_selector(BotPopup::onLoad),   {118.f, 133.f});
-        addBtn(mkSpr("Delete", 52, "GJ_button_06.png", 18.f, .46f), menu_selector(BotPopup::onDelete), {180.f, 133.f});
+        // Save and Load buttons (Delete moved to bottom-right GD trash icon)
+        addBtn(mkSpr("Save", 74, "GJ_button_01.png", 18.f, .46f), menu_selector(BotPopup::onSave), {76.f, 133.f});
+        addBtn(mkSpr("Load", 74, "GJ_button_01.png", 18.f, .46f), menu_selector(BotPopup::onLoad), {160.f, 133.f});
 
         addPanel(204.f, 102.f, {118.f, 61.f}, -1, 95);
         addLabel("TOOLS", "goldFont.fnt", {118.f, 99.f}, .48f);
@@ -1273,13 +1343,16 @@ protected:
         fitLabel(static_cast<CCLabelBMFont*>(impSpr->getChildren()->objectAtIndex(0)), 80.f, .43f);
         addBtn(impSpr, menu_selector(BotPopup::onImport), {167.f, 76.f});
 
-        auto expCSpr = mkSpr("Export Coords", 92, "GJ_button_01.png", 18.f, .41f);
-        fitLabel(static_cast<CCLabelBMFont*>(expCSpr->getChildren()->objectAtIndex(0)), 82.f, .41f);
-        addBtn(expCSpr, menu_selector(BotPopup::onExportCoords), {69.f, 42.f});
+        auto expCSpr = mkSpr("Coords", 66, "GJ_button_01.png", 18.f, .41f);
+        fitLabel(static_cast<CCLabelBMFont*>(expCSpr->getChildren()->objectAtIndex(0)), 56.f, .41f);
+        addBtn(expCSpr, menu_selector(BotPopup::onExportCoords), {58.f, 42.f});
 
-        auto expISpr = mkSpr("Export Inputs", 92, "GJ_button_02.png", 18.f, .41f);
-        fitLabel(static_cast<CCLabelBMFont*>(expISpr->getChildren()->objectAtIndex(0)), 82.f, .41f);
-        addBtn(expISpr, menu_selector(BotPopup::onExportInputs), {167.f, 42.f});
+        auto expISpr = mkSpr("Inputs", 66, "GJ_button_02.png", 18.f, .41f);
+        fitLabel(static_cast<CCLabelBMFont*>(expISpr->getChildren()->objectAtIndex(0)), 56.f, .41f);
+        addBtn(expISpr, menu_selector(BotPopup::onExportInputs), {126.f, 42.f});
+
+        // GD-style folder icon button for export files
+        addBtn(makeFolderIcon(), menu_selector(BotPopup::onExportCoords), {184.f, 42.f});
 
         // Right column: Clean unified card with page switcher & status strip
         addPanel(212.f, 218.f, {337.f, 117.f}, -1, 95);
@@ -1340,6 +1413,10 @@ protected:
         auto stLbl = addLabel(st.c_str(), "bigFont.fnt", {337.f, 24.f}, .27f);
         fitLabel(stLbl, 184.f, .27f);
 
+        // GD-style gear button (bottom-left) and trash icon button (bottom-right)
+        addBtn(makeGearIcon(), menu_selector(BotPopup::onMoreSettings), {22.f, 18.f}, -1);
+        addBtn(makeTrashIcon(), menu_selector(BotPopup::onDelete), {W - 22.f, 18.f}, -1);
+
         showPage();
         return true;
     }
@@ -1348,10 +1425,11 @@ protected:
         FLAlertLayer::create("Macro Bot",
             "<cg>Record</c>: records your inputs (practice mode).\n"
             "<cg>Play</c>: replays the loaded macro.\n"
-            "<cg>Save / Load / Delete</c>: manage your macros.\n"
-            "<cg>Import File</c>: .macro, .gdr (xdBot) and .gdr.json.\n"
-            "<cg>Export Coords / Inputs</c>: export a macro with or without coordinates.\n"
-            "Leaving a level stops the recording but keeps your inputs.",
+            "<cg>Save / Load</c>: manage your macros.\n"
+            "<cg>Trash icon (bottom-right)</c>: delete saved macros.\n"
+            "<cg>Folder icon</c>: export macros.\n"
+            "<cg>Gear icon (bottom-left)</c>: open mod settings.\n"
+            "<cg>Import File</c>: .macro, .gdr (xdBot) and .gdr.json.",
             "OK")->show();
     }
     void onPageFlip(CCObject*) { m_curPage = 1 - m_curPage; showPage(); }
