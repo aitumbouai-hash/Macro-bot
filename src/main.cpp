@@ -835,32 +835,47 @@ static CCNode* frameIcon(char const* frame, float scale) {
     }
     return nullptr;
 }
+// Scales a node so its visible width is exactly `diameter` (keeps every icon the same size)
+static void fitTo(CCNode* n, float diameter) {
+    float w = n->getContentSize().width;
+    if (w > 0.f) n->setScale(diameter / w);
+}
 
-// GD-style trash can icon for bottom-right corner
+// GD-style trash button: round red button, dark outline, gloss and a white trash can
 static CCNode* makeTrashIcon() {
-    const float S = 28.f;
+    const float R = 15.f;
     auto box = CCNode::create();
-    box->setContentSize({S, S});
+    box->setContentSize({R * 2, R * 2});
     box->setAnchorPoint({.5f, .5f});
     auto d = CCDrawNode::create();
-    ccColor4F outline = {0.06f, 0.06f, 0.08f, 1.f};
-    ccColor4F metal = {0.82f, 0.85f, 0.90f, 1.f};
-    ccColor4F inner = {0.20f, 0.22f, 0.27f, 1.f};
+    ccColor4F outline = {0.05f, 0.05f, 0.07f, 1.f};
+    ccColor4F redDark = {0.62f, 0.07f, 0.09f, 1.f};
+    ccColor4F red = {0.90f, 0.16f, 0.17f, 1.f};
+    ccColor4F gloss = {1.f, 0.60f, 0.55f, 0.35f};
+    ccColor4F white = {0.98f, 0.98f, 1.f, 1.f};
+    ccColor4F edge = {0.40f, 0.04f, 0.06f, 1.f};
+    CCPoint c = {R, R};
+    d->drawDot(c, R, outline);
+    d->drawDot(c, R - 1.6f, redDark);
+    d->drawDot({R, R + 1.2f}, R - 3.2f, red);
+    d->drawDot({R, R + 5.f}, R - 8.5f, gloss);
 
-    CCPoint bodyPts[4] = {{8.f, 5.f}, {20.f, 5.f}, {21.f, 18.f}, {7.f, 18.f}};
-    d->drawPolygon(bodyPts, 4, metal, 1.2f, outline);
-    d->drawSegment({11.5f, 7.5f}, {11.5f, 15.5f}, 1.1f, inner);
-    d->drawSegment({14.f, 7.5f}, {14.f, 15.5f}, 1.1f, inner);
-    d->drawSegment({16.5f, 7.5f}, {16.5f, 15.5f}, 1.1f, inner);
-    CCPoint lidPts[4] = {{6.f, 19.f}, {22.f, 19.f}, {21.f, 21.5f}, {7.f, 21.5f}};
-    d->drawPolygon(lidPts, 4, metal, 1.1f, outline);
-    CCPoint topPts[4] = {{11.5f, 21.5f}, {16.5f, 21.5f}, {16.5f, 23.8f}, {11.5f, 23.8f}};
-    d->drawPolygon(topPts, 4, metal, 1.0f, outline);
+    // lid and handle
+    CCPoint lid[4] = {{7.5f, 19.f}, {22.5f, 19.f}, {22.5f, 21.4f}, {7.5f, 21.4f}};
+    d->drawPolygon(lid, 4, white, .7f, edge);
+    CCPoint handle[4] = {{12.f, 21.4f}, {18.f, 21.4f}, {18.f, 23.4f}, {12.f, 23.4f}};
+    d->drawPolygon(handle, 4, white, .7f, edge);
+    // body with slots
+    CCPoint body[4] = {{9.f, 7.f}, {21.f, 7.f}, {19.8f, 18.4f}, {10.2f, 18.4f}};
+    d->drawPolygon(body, 4, white, .7f, edge);
+    d->drawSegment({12.6f, 9.4f}, {12.6f, 16.2f}, .75f, red);
+    d->drawSegment({15.f, 9.4f}, {15.f, 16.2f}, .75f, red);
+    d->drawSegment({17.4f, 9.4f}, {17.4f, 16.2f}, .75f, red);
     box->addChild(d);
     return box;
 }
 
-// GD-style folder icon (xdBot export / files style)
+// GD-style folder icon (fallback drawn by hand)
 static CCNode* makeFolderIcon() {
     if (auto spr = frameIcon("gj_folderBtn_001.png", .68f)) return spr;
     const float S = 30.f;
@@ -880,6 +895,15 @@ static CCNode* makeFolderIcon() {
     d->drawPolygon(frontPts, 4, goldFront, 1.2f, outline);
     box->addChild(d);
     return box;
+}
+// Folder as a round green GD button (like xdBot's folder button)
+static CCNode* makeFolderBtn() {
+    if (CCSpriteFrameCache::get()->spriteFrameByName("folderIcon_001.png")) {
+        auto ic = CCSprite::createWithSpriteFrameName("folderIcon_001.png");
+        ic->setScale(.7f);
+        return CircleButtonSprite::create(ic, CircleBaseColor::Green, CircleBaseSize::Small);
+    }
+    return makeFolderIcon();
 }
 
 // GD-style gear icon (xdBot settings button style)
@@ -1249,6 +1273,8 @@ public:
 
 class BotPopup : public BotBase {
 protected:
+    struct RowItem { CCNode* node; SEL_MenuHandler cb; };
+
     std::vector<CCNode*> m_pg[2];
     int m_curPage = 0;
     CCLabelBMFont* m_speedLbl = nullptr;
@@ -1286,6 +1312,27 @@ protected:
         m_mainLayer->addChild(pn);
         return reg(pg, pn);
     }
+    // Places buttons in one row, centered on cx, using each button's REAL width.
+    // If the row is wider than maxW, every button is shrunk by the same factor.
+    void addRow(std::vector<RowItem> items, float cx, float y, float gap, float maxW, int pg = -1) {
+        float sumW = 0.f;
+        for (auto& it : items) sumW += it.node->getContentSize().width * it.node->getScale();
+        float gaps = gap * static_cast<float>(items.empty() ? 0 : items.size() - 1);
+        if (sumW + gaps > maxW && sumW > 0.f) {
+            float f = std::max(.5f, (maxW - gaps) / sumW);
+            for (auto& it : items) it.node->setScale(it.node->getScale() * f);
+            sumW *= f;
+        }
+        float x = cx - (sumW + gaps) / 2.f;
+        for (auto& it : items) {
+            float w = it.node->getContentSize().width * it.node->getScale();
+            auto b = CCMenuItemSpriteExtra::create(it.node, this, it.cb);
+            b->setPosition({x + w / 2.f, y});
+            m_buttonMenu->addChild(b);
+            reg(pg, b);
+            x += w + gap;
+        }
+    }
     CCNode* arrowSpr(bool flip, float sc = .48f) {
         if (CCSpriteFrameCache::get()->spriteFrameByName("GJ_arrow_01_001.png")) {
             auto s = CCSprite::createWithSpriteFrameName("GJ_arrow_01_001.png");
@@ -1309,84 +1356,86 @@ protected:
     }
 
     bool init() {
-        const float W = 456.f, H = 268.f;
+        const float W = 456.f, H = 284.f;
         if (!initBase(W, H, "Macro Bot")) return false;
 
-        // Left column: Macro card + Tools card
-        addPanel(204.f, 112.f, {118.f, 174.f}, -1, 95);
-        std::string act = "Actions: " + std::to_string(Bot::macro.size());
-        auto actLbl = addLabel(act.c_str(), "bigFont.fnt", {26.f, 217.f}, .26f, true);
-        fitLabel(actLbl, 68.f, .26f);
-        addLabel("MACRO", "goldFont.fnt", {118.f, 217.f}, .54f);
+        // Layout: left column (Macro + Tools cards), right column (Hacks/Settings card)
+        // and a footer strip (y = 22) with gear | status | trash.
+        const float LCX = 116.f;     // center of the left cards
+        const float LCW = 204.f;     // width of the left cards
+        const float RCX = 335.f;     // center of the right card
+
+        // ===== MACRO card (y 148..248) =====
+        addPanel(LCW, 100.f, {LCX, 198.f}, -1, 95);
+        std::string act = "ACTIONS: " + std::to_string(Bot::macro.size());
+        auto actLbl = addLabel(act.c_str(), "bigFont.fnt", {26.f, 234.f}, .26f, true);
+        fitLabel(actLbl, 64.f, .26f);
+        addLabel("MACRO", "goldFont.fnt", {LCX, 234.f}, .54f);
 
         CCNode* infoSpr = frameIcon("GJ_infoIcon_001.png", .56f);
         if (!infoSpr) infoSpr = mkSpr("?", 22, "GJ_button_04.png", 18.f, .5f);
-        addBtn(infoSpr, menu_selector(BotPopup::onInfo), {206.f, 217.f});
+        addBtn(infoSpr, menu_selector(BotPopup::onInfo), {206.f, 234.f});
 
-        addTog(menu_selector(BotPopup::onRecordTog), Bot::recording, {74.f, 185.f}, .84f);
-        addTog(menu_selector(BotPopup::onPlay), Bot::playing, {162.f, 185.f}, .84f);
-        addLabel("RECORD", "bigFont.fnt", {74.f, 160.f}, .27f);
-        addLabel("PLAY", "bigFont.fnt", {162.f, 160.f}, .27f);
+        addTog(menu_selector(BotPopup::onRecordTog), Bot::recording, {LCX - 42.f, 208.f}, .8f);
+        addTog(menu_selector(BotPopup::onPlay), Bot::playing, {LCX + 42.f, 208.f}, .8f);
+        addLabel("RECORD", "bigFont.fnt", {LCX - 42.f, 187.f}, .27f);
+        addLabel("PLAY", "bigFont.fnt", {LCX + 42.f, 187.f}, .27f);
 
-        // Save and Load buttons (Delete moved to bottom-right GD trash icon)
-        addBtn(mkSpr("Save", 74, "GJ_button_01.png", 18.f, .46f), menu_selector(BotPopup::onSave), {76.f, 133.f});
-        addBtn(mkSpr("Load", 74, "GJ_button_01.png", 18.f, .46f), menu_selector(BotPopup::onLoad), {160.f, 133.f});
+        addRow({
+            {mkSpr("Save", 66, "GJ_button_01.png", 20.f, .46f), menu_selector(BotPopup::onSave)},
+            {mkSpr("Load", 66, "GJ_button_01.png", 20.f, .46f), menu_selector(BotPopup::onLoad)},
+        }, LCX, 164.f, 10.f, LCW - 20.f);
 
-        addPanel(204.f, 102.f, {118.f, 61.f}, -1, 95);
-        addLabel("TOOLS", "goldFont.fnt", {118.f, 99.f}, .48f);
+        // ===== TOOLS card (y 44..140) =====
+        addPanel(LCW, 96.f, {LCX, 92.f}, -1, 95);
+        addLabel("TOOLS", "goldFont.fnt", {LCX, 127.f}, .48f);
 
-        auto autoSpr = mkSpr(Bot::autoOn ? "Stop Auto" : "Auto Macro", 92, "GJ_button_02.png", 18.f, .43f);
-        fitLabel(static_cast<CCLabelBMFont*>(autoSpr->getChildren()->objectAtIndex(0)), 80.f, .43f);
-        addBtn(autoSpr, menu_selector(BotPopup::onAuto), {69.f, 76.f});
+        addRow({
+            {mkSpr(Bot::autoOn ? "Stop Auto" : "Auto Macro", 84, "GJ_button_02.png", 20.f, .42f), menu_selector(BotPopup::onAuto)},
+            {mkSpr("Import File", 84, "GJ_button_01.png", 20.f, .42f), menu_selector(BotPopup::onImport)},
+        }, LCX, 101.f, 8.f, LCW - 16.f);
 
-        auto impSpr = mkSpr("Import File", 92, "GJ_button_01.png", 18.f, .43f);
-        fitLabel(static_cast<CCLabelBMFont*>(impSpr->getChildren()->objectAtIndex(0)), 80.f, .43f);
-        addBtn(impSpr, menu_selector(BotPopup::onImport), {167.f, 76.f});
+        CCNode* folderBtn = makeFolderBtn();
+        fitTo(folderBtn, 28.f);
+        addRow({
+            {folderBtn, menu_selector(BotPopup::onExportCoords)},
+            {mkSpr("Coords", 54, "GJ_button_01.png", 20.f, .4f), menu_selector(BotPopup::onExportCoords)},
+            {mkSpr("Inputs", 54, "GJ_button_02.png", 20.f, .4f), menu_selector(BotPopup::onExportInputs)},
+        }, LCX, 66.f, 8.f, LCW - 16.f);
 
-        auto expCSpr = mkSpr("Coords", 66, "GJ_button_01.png", 18.f, .41f);
-        fitLabel(static_cast<CCLabelBMFont*>(expCSpr->getChildren()->objectAtIndex(0)), 56.f, .41f);
-        addBtn(expCSpr, menu_selector(BotPopup::onExportCoords), {58.f, 42.f});
-
-        auto expISpr = mkSpr("Inputs", 66, "GJ_button_02.png", 18.f, .41f);
-        fitLabel(static_cast<CCLabelBMFont*>(expISpr->getChildren()->objectAtIndex(0)), 56.f, .41f);
-        addBtn(expISpr, menu_selector(BotPopup::onExportInputs), {126.f, 42.f});
-
-        // GD-style folder icon button for export files
-        addBtn(makeFolderIcon(), menu_selector(BotPopup::onExportCoords), {184.f, 42.f});
-
-        // Right column: Clean unified card with page switcher & status strip
-        addPanel(212.f, 218.f, {337.f, 117.f}, -1, 95);
+        // ===== Right card: Hacks / Settings (y 44..248) =====
+        addPanel(214.f, 204.f, {RCX, 146.f}, -1, 95);
         m_dots = CCDrawNode::create();
-        m_dots->setPosition({337.f, 199.f});
+        m_dots->setPosition({RCX, 213.f});
         m_mainLayer->addChild(m_dots);
-        addBtn(arrowSpr(false, .46f), menu_selector(BotPopup::onPageFlip), {242.f, 212.f});
-        addBtn(arrowSpr(true,  .46f), menu_selector(BotPopup::onPageFlip), {432.f, 212.f});
+        addBtn(arrowSpr(false, .46f), menu_selector(BotPopup::onPageFlip), {250.f, 228.f});
+        addBtn(arrowSpr(true,  .46f), menu_selector(BotPopup::onPageFlip), {420.f, 228.f});
 
-        // Page 0: Hacks
-        addLabel("HACKS", "goldFont.fnt", {337.f, 212.f}, .56f, false, 0);
+        // -- Page 0: Hacks --
+        addLabel("HACKS", "goldFont.fnt", {RCX, 228.f}, .56f, false, 0);
 
-        addPanel(196.f, 26.f, {337.f, 173.f}, 0, 65);
-        addLabel("Speedhack", "bigFont.fnt", {248.f, 173.f}, .31f, true, 0);
-        m_speedLbl = addLabel(fmt::format("{:.2f}", Bot::speedValue()).c_str(), "bigFont.fnt", {356.f, 173.f}, .31f, false, 0);
-        addBtn(arrowSpr(false, .32f), menu_selector(BotPopup::onSpeedMinus), {331.f, 173.f}, 0);
-        addBtn(arrowSpr(true,  .32f), menu_selector(BotPopup::onSpeedPlus),  {381.f, 173.f}, 0);
-        addTog(menu_selector(BotPopup::onSpeedTog), Bot::speedOn, {417.f, 173.f}, .54f, 0);
+        addPanel(190.f, 26.f, {RCX, 190.f}, 0, 65);
+        addLabel("Speedhack", "bigFont.fnt", {248.f, 190.f}, .31f, true, 0);
+        m_speedLbl = addLabel(fmt::format("{:.2f}", Bot::speedValue()).c_str(), "bigFont.fnt", {366.f, 190.f}, .31f, false, 0);
+        addBtn(arrowSpr(false, .32f), menu_selector(BotPopup::onSpeedMinus), {342.f, 190.f}, 0);
+        addBtn(arrowSpr(true,  .32f), menu_selector(BotPopup::onSpeedPlus),  {390.f, 190.f}, 0);
+        addTog(menu_selector(BotPopup::onSpeedTog), Bot::speedOn, {414.f, 190.f}, .54f, 0);
 
-        addPanel(196.f, 26.f, {337.f, 141.f}, 0, 65);
-        addLabel("Noclip", "bigFont.fnt", {248.f, 141.f}, .31f, true, 0);
-        addTog(menu_selector(BotPopup::onNoclip), Bot::noclip, {417.f, 141.f}, .54f, 0);
+        addPanel(190.f, 26.f, {RCX, 158.f}, 0, 65);
+        addLabel("Noclip", "bigFont.fnt", {248.f, 158.f}, .31f, true, 0);
+        addTog(menu_selector(BotPopup::onNoclip), Bot::noclip, {414.f, 158.f}, .54f, 0);
 
-        addPanel(196.f, 26.f, {337.f, 109.f}, 0, 65);
-        addLabel("Input Fixes", "bigFont.fnt", {248.f, 109.f}, .31f, true, 0);
-        auto fixT = addTog(menu_selector(BotPopup::onSetting), Bot::setB("input-fixes"), {417.f, 109.f}, .54f, 0);
+        addPanel(190.f, 26.f, {RCX, 126.f}, 0, 65);
+        addLabel("Input Fixes", "bigFont.fnt", {248.f, 126.f}, .31f, true, 0);
+        auto fixT = addTog(menu_selector(BotPopup::onSetting), Bot::setB("input-fixes"), {414.f, 126.f}, .54f, 0);
         fixT->setUserObject("key", CCString::create("input-fixes"));
 
-        auto tip = addLabel("Clock button (top right) toggles speed in a level", "bigFont.fnt", {337.f, 72.f}, .25f, false, 0);
-        fitLabel(tip, 192.f, .25f);
+        auto tip = addLabel("Clock button (top right) toggles speed in a level", "bigFont.fnt", {RCX, 88.f}, .25f, false, 0);
+        fitLabel(tip, 188.f, .25f);
         tip->setOpacity(175);
 
-        // Page 1: Settings
-        addLabel("SETTINGS", "goldFont.fnt", {337.f, 212.f}, .56f, false, 1);
+        // -- Page 1: Settings --
+        addLabel("SETTINGS", "goldFont.fnt", {RCX, 228.f}, .56f, false, 1);
         struct Row { char const* text; char const* key; };
         Row rows[] = {
             {"Auto Safe Mode", "auto-safe-mode"},
@@ -1394,28 +1443,33 @@ protected:
             {"Watermark", "watermark"},
             {"Click Sounds", "click-sounds"},
         };
-        float y = 175.f;
+        float y = 190.f;
         for (auto& r : rows) {
-            addPanel(196.f, 24.f, {337.f, y}, 1, 65);
+            addPanel(190.f, 24.f, {RCX, y}, 1, 65);
             addLabel(r.text, "bigFont.fnt", {248.f, y}, .30f, true, 1);
-            auto t = addTog(menu_selector(BotPopup::onSetting), Bot::setB(r.key), {417.f, y}, .52f, 1);
+            auto t = addTog(menu_selector(BotPopup::onSetting), Bot::setB(r.key), {414.f, y}, .52f, 1);
             t->setUserObject("key", CCString::create(r.key));
             y -= 28.f;
         }
-        addBtn(mkSpr("More Settings", 112, "GJ_button_04.png", 18.f, .46f),
-               menu_selector(BotPopup::onMoreSettings), {337.f, 56.f}, 1);
+        addRow({
+            {mkSpr("More Settings", 104, "GJ_button_04.png", 20.f, .44f), menu_selector(BotPopup::onMoreSettings)},
+        }, RCX, 70.f, 0.f, 190.f, 1);
 
-        // Clean status footer inside right card
-        addPanel(196.f, 18.f, {337.f, 24.f}, -1, 80);
+        // ===== Footer (y = 22): gear | status | trash =====
         std::string mode = Bot::autoOn ? "Auto Macro" : Bot::recording ? "Recording" : Bot::playing ? "Playing" : "Idle";
         std::string nm = !Bot::macroName.empty() ? Bot::macroName : (Bot::macro.empty() ? "none" : "unsaved");
         std::string st = nm + " | " + mode;
-        auto stLbl = addLabel(st.c_str(), "bigFont.fnt", {337.f, 24.f}, .27f);
-        fitLabel(stLbl, 184.f, .27f);
+        addPanel(190.f, 22.f, {W / 2, 22.f}, -1, 90);
+        auto stLbl = addLabel(st.c_str(), "bigFont.fnt", {W / 2, 22.f}, .27f);
+        fitLabel(stLbl, 176.f, .27f);
 
-        // GD-style gear button (bottom-left) and trash icon button (bottom-right)
-        addBtn(makeGearIcon(), menu_selector(BotPopup::onMoreSettings), {22.f, 18.f}, -1);
-        addBtn(makeTrashIcon(), menu_selector(BotPopup::onDelete), {W - 22.f, 18.f}, -1);
+        CCNode* gear = makeGearIcon();
+        fitTo(gear, 30.f);
+        addBtn(gear, menu_selector(BotPopup::onMoreSettings), {34.f, 22.f});
+
+        CCNode* trash = makeTrashIcon();
+        fitTo(trash, 30.f);
+        addBtn(trash, menu_selector(BotPopup::onDelete), {W - 34.f, 22.f});
 
         showPage();
         return true;
