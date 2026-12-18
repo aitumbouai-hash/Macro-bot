@@ -732,7 +732,7 @@ class $modify(BotScheduler, CCScheduler) {
 };
 
 class $modify(BotGameObject, GameObject) {
-    void addGlow(gd::string p0) {
+    void addGlow(std::string p0) {
         GameObject::addGlow(std::move(p0));
         if (!Bot::layoutMode || !PlayLayer::get()) return;
         if ((m_objectType == GameObjectType::Decoration &&
@@ -780,17 +780,15 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
     }
 
     void stepNoclipStats() {
-        if (!PlayLayer::get()) {
+        auto pl = PlayLayer::get();
+        if (!pl) {
             Bot::resetNoclipStats();
             return;
         }
-        if (m_hasCompletedLevel || m_levelEndAnimationStarted) return;
+        if (pl->m_hasCompletedLevel || pl->m_levelEndAnimationStarted) return;
 
         if (Bot::noclipDeadLastFrame) {
             Bot::noclipDeadFrames++;
-            if (!Bot::noclipDeadLastFrame) {
-                Bot::noclipDeaths++;
-            }
         }
         Bot::noclipDeadLastFrame = false;
 
@@ -978,7 +976,7 @@ class AutoGenPopup : public Popup {
     bool m_notifiedDone = false;
 
 protected:
-    bool init() {
+    bool init() override {
         if (!Popup::init(320.f, 140.f, "square02_001.png")) return false;
         m_bgSprite->setColor({24, 30, 48});
         this->setTitle("Auto Macro");
@@ -1058,7 +1056,7 @@ public:
 class $modify(BotPlayLayer, PlayLayer) {
     struct Fields { bool quitting = false; };
 
-    void addObject(GameObject* obj) {
+    void addObject(GameObject* obj) override {
         if (Bot::layoutMode && obj) {
             if (Bot::s_objectFilter.contains(obj->m_objectID)) {
                 obj->m_isHide = true;
@@ -1102,7 +1100,7 @@ class $modify(BotPlayLayer, PlayLayer) {
         Notification::create(msg, NotificationIcon::Info, .8f)->show();
     }
 
-    void postUpdate(float dt) {
+    void postUpdate(float dt) override {
         PlayLayer::postUpdate(dt);
         if (Bot::simulating) return;
         if (!Bot::generating) Bot::applyTimeScale();
@@ -1154,11 +1152,11 @@ class $modify(BotPlayLayer, PlayLayer) {
         }
         wm->setVisible(active && Bot::setB("watermark"));
     }
-    void update(float dt) {
+    void update(float dt) override {
         if (Bot::generating) return;
         PlayLayer::update(dt);
     }
-    void destroyPlayer(PlayerObject* player, GameObject* object) {
+    void destroyPlayer(PlayerObject* player, GameObject* object) override {
         if (Bot::simulating) { Bot::simDied = true; return; }
         if (Bot::generating) { Bot::simDied = true; return; }
         if (object == m_anticheatSpike) {
@@ -1178,7 +1176,7 @@ class $modify(BotPlayLayer, PlayLayer) {
         }
         PlayLayer::destroyPlayer(player, object);
     }
-    void levelComplete() {
+    void levelComplete() override {
         if (Bot::simulating) { Bot::simDone = true; return; }
         if (Bot::generating) { Bot::simDone = true; return; }
         bool used = Bot::botActive();
@@ -1193,7 +1191,7 @@ class $modify(BotPlayLayer, PlayLayer) {
         }
         PlayLayer::levelComplete();
     }
-    void resetLevel() {
+    void resetLevel() override {
         if (Bot::forcedTest) { m_isTestMode = false; Bot::forcedTest = false; }
         Bot::completedWithBot = false;
         Bot::fixStarted = false;
@@ -1201,7 +1199,7 @@ class $modify(BotPlayLayer, PlayLayer) {
         Bot::resetNoclipStats();
         PlayLayer::resetLevel();
     }
-    void onQuit() {
+    void onQuit() override {
         m_fields->quitting = true;
         if (m_uiLayer) {
             if (auto m = m_uiLayer->getChildByID("bot-clock-menu"_spr)) m->setVisible(false);
@@ -1225,7 +1223,7 @@ class $modify(BotPlayLayer, PlayLayer) {
 };
 
 class $modify(BotLevel, GJGameLevel) {
-    void savePercentage(int percent, bool isPracticeMode, int clicks, int attempts, bool isChkValid) {
+    void savePercentage(int percent, bool isPracticeMode, int clicks, int attempts, bool isChkValid) override {
         if (Bot::setB("auto-safe-mode") && (Bot::botActive() || Bot::completedWithBot)) return;
         GJGameLevel::savePercentage(percent, isPracticeMode, clicks, attempts, isChkValid);
     }
@@ -1241,7 +1239,7 @@ static void fitLabel(CCLabelBMFont* l, float maxW, float maxScale) {
 class $modify(BotEnd, EndLevelLayer) {
     struct Fields { int n = 0; bool found = false; };
 
-    void customSetup() {
+    void customSetup() override {
         EndLevelLayer::customSetup();
         if (!Bot::completedWithBot) return;
         this->schedule(schedule_selector(BotEnd::tick), 0.3f, 3, 0.1f);
@@ -1563,7 +1561,7 @@ protected:
 
 class CopyInputsSelectPopup : public ListPopup {
 protected:
-    bool init() {
+    bool init() override {
         for (auto& e : Bot::listEntries(true)) m_items.push_back({e.displayName, e.fullPath.string()});
         return initList(
             "Copy as Inputs",
@@ -1591,7 +1589,7 @@ public:
 class SavePopup : public BotBase {
     TextInput* m_input = nullptr;
 protected:
-    bool init() {
+    bool init() override {
         if (!initBase(320.f, 170.f, "Save macro")) return false;
         auto sz = m_mainLayer->getContentSize();
         m_input = TextInput::create(240.f, "Macro name");
@@ -1753,7 +1751,7 @@ protected:
         drawDots();
     }
 
-    bool init() {
+    bool init() override {
         const float W = 456.f, H = 284.f;
         if (!initBase(W, H, "Macro Bot")) return false;
 
@@ -2012,7 +2010,7 @@ public:
 };
 
 class $modify(BotPause, PauseLayer) {
-    void customSetup() {
+    void customSetup() override {
         PauseLayer::customSetup();
         Bot::resetTimeScale();
         auto spr = CircleButtonSprite::create(
