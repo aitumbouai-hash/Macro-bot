@@ -11,6 +11,8 @@
 #include <Geode/modify/CCScheduler.hpp>
 #include <Geode/modify/FMODAudioEngine.hpp>
 #include <fmod.hpp>
+#include <array>
+#include <bit>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -23,6 +25,8 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <span>
+#include <unordered_map>
 #include <unordered_set>
 
 using namespace geode::prelude;
@@ -41,6 +45,73 @@ struct MacroEntry {
     std::string displayName;
     fs::path fullPath;
 };
+
+namespace {
+
+class GDR2Reader {
+public:
+    explicit GDR2Reader(std::span<std::uint8_t const> data) : m_data(data) {}
+
+    bool readBytes(void* out, size_t size) {
+        if (size > m_data.size()) return false;
+        std::memcpy(out, m_data.data(), size);
+        m_data = m_data.subspan(size);
+        return true;
+    }
+
+    bool skip(size_t size) {
+        if (size > m_data.size()) return false;
+        m_data = m_data.subspan(size);
+        return true;
+    }
+
+    template <typename T>
+    bool readVarint(T& out) {
+        static_assert(std::is_integral_v<T>);
+        uint64_t value = 0;
+        int shift = 0;
+        while (true) {
+            if (m_data.empty() || shift > 63) return false;
+            auto byte = m_data.front();
+            m_data = m_data.subspan(1);
+            value |= static_cast<uint64_t>(byte & 0x7F) << shift;
+            if ((byte & 0x80) == 0) break;
+            shift += 7;
+        }
+        out = static_cast<T>(value);
+        return true;
+    }
+
+    template <typename T>
+    bool readBE(T& out) {
+        std::array<std::uint8_t, sizeof(T)> bytes{};
+        if (!readBytes(bytes.data(), bytes.size())) return false;
+        if constexpr (std::endian::native == std::endian::little)
+            std::reverse(bytes.begin(), bytes.end());
+        std::memcpy(&out, bytes.data(), sizeof(T));
+        return true;
+    }
+
+    bool readBool(bool& out) {
+        uint8_t value = 0;
+        if (!readVarint(value)) return false;
+        out = value != 0;
+        return true;
+    }
+
+    bool readString(std::string& out) {
+        size_t size = 0;
+        if (!readVarint(size) || size > m_data.size()) return false;
+        out.assign(reinterpret_cast<char const*>(m_data.data()), size);
+        m_data = m_data.subspan(size);
+        return true;
+    }
+
+private:
+    std::span<std::uint8_t const> m_data;
+};
+
+} // namespace
 
 namespace Bot {
     inline std::vector<Action> macro;
@@ -481,6 +552,97 @@ namespace Bot {
         out = obj.compare(p, 4, "true") == 0;
         return true;
     }
+
+    inline bool parseGdr2Binary(fs::path const& path, std::vector<Action>& outMacro, std::string& outName) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) {
+            importError = "Could not open binary GDR file.";
+            return false;
+        }
+        std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        if (data.size() < 4 || data[0] != 'G' || data[1] != 'D' || data[2] != 'R') {
+            importError = "Invalid GDR header.";
+            return false;
+        }
+
+        GDR2Reader reader(data);
+        char magic[3]{};
+        if (!reader.readBytes(magic, sizeof(magic))) return false;
+
+        uint64_t version = 0;
+        if (!reader.readVarint(version) || version != 2) {
+            importError = "Unsupported GDR binary version.";
+            return false;
+        }
+
+        std::string inputTag, author, desc, botName, levelNameStr;
+        float duration = 0.f;
+        double framerate = 240.0;
+        int gameVersion = 0, replaySeed = 0, coins = 0, botVersion = 0, levelId = 0;
+        bool ldm = false, platformer = false;
+
+        if (!reader.readString(inputTag) || !reader.readString(author) ||
+            !reader.readString(desc) || !reader.readBE(duration) ||
+            !reader.readVarint(gameVersion) || !reader.readBE(framerate) ||
+            !reader.readVarint(replaySeed) || !reader.readVarint(coins) ||
+            !reader.readBool(ldm) || !reader.readBool(platformer) ||
+            !reader.readString(botName) || !reader.readVarint(botVersion) ||
+            !reader.readVarint(levelId) || !reader.readString(levelNameStr)) {
+            importError = "Corrupted GDR2 header.";
+            return false;
+        }
+
+        size_t extensionSize = 0;
+        if (!reader.readVarint(extensionSize) || !reader.skip(extensionSize)) return false;
+
+        size_t deathCount = 0;
+        if (!reader.readVarint(deathCount)) return false;
+        for (size_t i = 0; i < deathCount; ++i) {
+            uint64_t delta = 0;
+            if (!reader.readVarint(delta)) return false;
+        }
+
+        size_t inputCount = 0, p1InputCount = 0;
+        if (!reader.readVarint(inputCount) || !reader.readVarint(p1InputCount) || p1InputCount > inputCount) {
+            importError = "Invalid GDR2 input counts.";
+            return false;
+        }
+
+        double fps = framerate > 0.0 ? framerate : static_cast<double>(BASE_TPS);
+        double scale = static_cast<double>(BASE_TPS) / fps;
+        bool hasInputExtensions = !inputTag.empty();
+
+        std::vector<Action> m;
+        m.reserve(inputCount);
+        uint64_t p1Frame = 0, p2Frame = 0;
+
+        for (size_t i = 0; i < inputCount; ++i) {
+            uint64_t packed = 0;
+            if (!reader.readVarint(packed)) return false;
+            bool player2 = i >= p1InputCount;
+            uint64_t& frameBase = player2 ? p2Frame : p1Frame;
+            uint64_t delta = platformer ? (packed >> 3) : (packed >> 1);
+            int button = platformer ? static_cast<int>((packed >> 1) & 0b11) : 1;
+            bool down = (packed & 1) != 0;
+            frameBase += delta;
+
+            int scaledFrame = static_cast<int>(std::llround(static_cast<double>(frameBase) * scale));
+            m.push_back(Action{scaledFrame, button, down, !player2});
+
+            if (hasInputExtensions) {
+                size_t inputExtSize = 0;
+                if (!reader.readVarint(inputExtSize) || !reader.skip(inputExtSize)) return false;
+            }
+        }
+
+        if (m.empty()) return false;
+        std::sort(m.begin(), m.end(), [](auto& x, auto& y){ return x.frame < y.frame; });
+        outName = clean(path.stem().string());
+        if (outName.empty()) outName = "imported_gdr2";
+        outMacro = std::move(m);
+        return true;
+    }
+
     inline bool parseXdJson(fs::path const& path, std::vector<Action>& outMacro, std::string& outName) {
         std::ifstream f(path, std::ios::binary);
         if (!f) return false;
@@ -546,9 +708,9 @@ namespace Bot {
         std::string lower = toLowerCopy(fn);
         std::string ext = toLowerCopy(p.extension().string());
 
-        if (ext == ".gdr2" || isGdrBinaryHeader(p)) {
-            importError = "Binary GDR/GDR2 file is not supported directly yet; export as .gdr.json.";
-            return false;
+        if (ext == ".gdr2" || ext == ".gdr" || isGdrBinaryHeader(p)) {
+            if (outIsXdJson) *outIsXdJson = true;
+            return parseGdr2Binary(p, outMacro, outName);
         }
         if (endsWith(lower, ".gdr.json") || ext == ".json") {
             if (outIsXdJson) *outIsXdJson = true;
@@ -575,7 +737,7 @@ namespace Bot {
             std::string ext = toLowerCopy(p.extension().string());
             if (ext == ".macro") {
                 r.push_back({p.stem().string(), p});
-            } else if (!coordsOnly && (endsWith(lower, ".gdr.json") || ext == ".json")) {
+            } else if (!coordsOnly && (endsWith(lower, ".gdr.json") || ext == ".json" || ext == ".gdr" || ext == ".gdr2")) {
                 std::string stem = endsWith(lower, ".gdr.json") ? fn.substr(0, fn.size() - 9) : p.stem().string();
                 r.push_back({stem + " [Inputs]", p});
             }
@@ -752,6 +914,273 @@ namespace Bot {
                 break;
             }
         }
+    }
+}
+
+namespace GatoPathFinder {
+    struct State {
+        bool running = false;
+        bool handlingDeath = false;
+        bool previousPlaying = false;
+        int bestFrame = 0;
+        int currentAttemptBest = 0;
+        int backtrackStep = 4;
+        int maxShiftPerAction = 6;
+        int maxActionsBack = 8;
+        int warmupFrames = 12;
+        int minActionFrame = 6;
+        int minProgressForRecord = 2;
+        int minSolveFrame = 30;
+        int searchWindowFrames = 120;
+        int addAttempts = 0;
+        int maxAddedActions = 24;
+        int restartSerial = 0;
+        int lastHandledDeathSerial = -1;
+        bool attemptArmed = false;
+        bool spawnCaptured = false;
+        CCPoint spawnPoint = CCPointZero;
+        std::unordered_map<std::string, int> shiftAttempts;
+    };
+
+    inline State& get() {
+        static State s;
+        return s;
+    }
+
+    inline bool isRunning() { return get().running; }
+
+    inline std::string actionKey(Action const& a) {
+        return fmt::format("{}:{}:{}:{}", a.frame, a.button, a.p1 ? 1 : 2, a.down ? 1 : 0);
+    }
+
+    inline void clearActionFix(Action& a) {
+        a.fix = false;
+        a.x = 0.f;
+        a.y = 0.f;
+        a.rot = 0.f;
+        a.yv = 0.f;
+    }
+
+    inline void insertSorted(std::vector<Action>& list, Action const& act) {
+        auto it = std::upper_bound(list.begin(), list.end(), act,
+            [](Action const& l, Action const& r) { return l.frame < r.frame; });
+        list.insert(it, act);
+    }
+
+    inline bool hasExactAction(std::vector<Action> const& list, Action const& act) {
+        return std::any_of(list.begin(), list.end(), [&](Action const& e) {
+            return e.frame == act.frame && e.button == act.button &&
+                   e.p1 == act.p1 && e.down == act.down;
+        });
+    }
+
+    inline bool shiftCandidate(std::vector<Action>& list, State& st,
+                               int frameFloor, int frameLimit, int mode) {
+        int considered = 0;
+        for (int i = static_cast<int>(list.size()) - 1; i >= 0; --i) {
+            Action act = list[i];
+            if (act.frame > frameLimit) continue;
+            if (act.frame < frameFloor) break;
+
+            bool match = false;
+            if (mode == 0) match = (act.button == 1 && act.down);
+            else if (mode == 1) match = act.down;
+            else match = true;
+            if (!match) continue;
+
+            if (++considered > st.maxActionsBack) break;
+
+            std::string key = actionKey(act);
+            int tries = st.shiftAttempts[key];
+            if (tries >= st.maxShiftPerAction) continue;
+
+            int oldFrame = act.frame;
+            int newFrame = std::max(st.minActionFrame, oldFrame - st.backtrackStep * (tries + 1));
+            if (i > 0) newFrame = std::max(newFrame, list[i - 1].frame + 1);
+            if (newFrame >= oldFrame) continue;
+
+            act.frame = newFrame;
+            clearActionFix(act);
+
+            list.erase(list.begin() + i);
+            insertSorted(list, act);
+
+            st.shiftAttempts.erase(key);
+            st.shiftAttempts[actionKey(act)] = tries + 1;
+            return true;
+        }
+        return false;
+    }
+
+    inline void stop(std::string const& msg = "", bool error = false) {
+        auto& st = get();
+        if (!st.running && msg.empty()) return;
+        st.running = false;
+        st.handlingDeath = false;
+        Bot::playing = st.previousPlaying;
+        if (!msg.empty()) {
+            Notification::create(msg, error ? NotificationIcon::Error : NotificationIcon::Success)->show();
+        }
+    }
+
+    inline void start(PlayLayer* pl) {
+        if (!pl) return;
+        auto& st = get();
+        if (st.running) return;
+
+        st.running = true;
+        st.handlingDeath = false;
+        st.previousPlaying = Bot::playing;
+        st.bestFrame = 0;
+        st.currentAttemptBest = 0;
+        st.addAttempts = 0;
+        st.shiftAttempts.clear();
+        st.restartSerial = 0;
+        st.lastHandledDeathSerial = -1;
+        st.attemptArmed = false;
+        st.spawnCaptured = false;
+        st.spawnPoint = CCPointZero;
+
+        Bot::recording = false;
+        Bot::autoOn = false;
+        Bot::cancelGeneration();
+        Bot::playing = true;
+        Bot::idx = 0;
+        Bot::lastFrame = -1;
+        Bot::fixStarted = false;
+
+        if (pl->m_isPaused) {
+            if (auto pause = CCDirector::get()->getRunningScene()->getChildByType<PauseLayer>(0)) {
+                pause->onResume(nullptr);
+            }
+        }
+        pl->resetLevel();
+        Notification::create("PathFinder started", NotificationIcon::Info)->show();
+    }
+
+    inline void onFrame(PlayLayer* pl, int frame) {
+        auto& st = get();
+        if (!st.running) return;
+
+        if (frame <= 1) {
+            st.attemptArmed = false;
+            st.spawnCaptured = false;
+        }
+        if (pl && pl->m_player1) {
+            if (!st.spawnCaptured) {
+                st.spawnPoint = pl->m_player1->getPosition();
+                st.spawnCaptured = true;
+            }
+            if (!st.attemptArmed) {
+                auto pos = pl->m_player1->getPosition();
+                if (std::abs(pos.x - st.spawnPoint.x) > 24.f ||
+                    std::abs(pos.y - st.spawnPoint.y) > 24.f ||
+                    frame >= st.minSolveFrame) {
+                    st.attemptArmed = true;
+                }
+            }
+        } else if (frame >= st.minSolveFrame) {
+            st.attemptArmed = true;
+        }
+
+        if (frame > st.currentAttemptBest) st.currentAttemptBest = frame;
+        if (frame > st.warmupFrames) st.lastHandledDeathSerial = -1;
+    }
+
+    inline void onLevelComplete(int frame) {
+        auto& st = get();
+        if (!st.running) return;
+        st.currentAttemptBest = std::max(st.currentAttemptBest, frame);
+        if (st.currentAttemptBest >= st.minProgressForRecord &&
+            st.currentAttemptBest > st.bestFrame) {
+            st.bestFrame = st.currentAttemptBest;
+        }
+        stop(fmt::format("PathFinder completed at frame {}.", st.bestFrame));
+    }
+
+    inline void onDeath(int frame) {
+        auto& st = get();
+        if (!st.running || st.handlingDeath) return;
+        if (st.lastHandledDeathSerial == st.restartSerial) return;
+
+        st.handlingDeath = true;
+        st.lastHandledDeathSerial = st.restartSerial;
+        st.currentAttemptBest = std::max(st.currentAttemptBest, frame);
+
+        if (!st.attemptArmed || st.currentAttemptBest < st.minSolveFrame) {
+            st.handlingDeath = false;
+            return;
+        }
+
+        if (st.currentAttemptBest >= st.minProgressForRecord &&
+            st.currentAttemptBest > st.bestFrame) {
+            st.bestFrame = st.currentAttemptBest;
+            st.shiftAttempts.clear();
+            st.addAttempts = 0;
+        }
+
+        auto& list = Bot::macro;
+        int effectiveFrame = std::max(frame, st.minActionFrame);
+        int anchorFrame = st.bestFrame > 0 ? std::max(st.bestFrame, effectiveFrame) : effectiveFrame;
+        int frameFloor = std::max(st.minActionFrame, anchorFrame - st.searchWindowFrames);
+        int frameLimit = std::max(
+            std::max(st.bestFrame, effectiveFrame),
+            st.currentAttemptBest <= st.warmupFrames ? st.warmupFrames : effectiveFrame
+        );
+
+        bool changed = shiftCandidate(list, st, frameFloor, frameLimit, 0)
+                    || shiftCandidate(list, st, frameFloor, frameLimit, 1)
+                    || shiftCandidate(list, st, frameFloor, frameLimit, 2);
+
+        if (!changed && st.addAttempts < st.maxAddedActions) {
+            int targetFrame = std::clamp(
+                frameLimit - st.backtrackStep * (st.addAttempts + 1), frameFloor, frameLimit);
+            Action press{targetFrame, 1, true, true};
+            Action release{targetFrame + 1, 1, false, true};
+            bool inserted = false;
+            if (!hasExactAction(list, press))   { insertSorted(list, press);   inserted = true; }
+            if (!hasExactAction(list, release)) { insertSorted(list, release); inserted = true; }
+            if (!inserted) {
+                st.addAttempts++;
+                targetFrame = std::clamp(targetFrame - st.backtrackStep, frameFloor, frameLimit);
+                press.frame = targetFrame;
+                release.frame = targetFrame + 1;
+                if (!hasExactAction(list, press))   insertSorted(list, press);
+                if (!hasExactAction(list, release)) insertSorted(list, release);
+            }
+            st.addAttempts++;
+            changed = true;
+        }
+
+        if (!changed) {
+            stop(fmt::format("CRITICAL STUCK at frame {}!", std::max(st.bestFrame, frame)), true);
+            return;
+        }
+
+        std::sort(list.begin(), list.end(), [](Action const& a, Action const& b) {
+            return a.frame < b.frame;
+        });
+
+        Loader::get()->queueInMainThread([] {
+            auto& s = get();
+            if (!s.running) { s.handlingDeath = false; return; }
+            if (auto pl = PlayLayer::get()) {
+                if (pl->m_isPaused) {
+                    if (auto pause = CCDirector::get()->getRunningScene()->getChildByType<PauseLayer>(0)) {
+                        pause->onResume(nullptr);
+                    }
+                }
+                pl->resetLevel();
+            }
+            s.currentAttemptBest = 0;
+            s.attemptArmed = false;
+            s.spawnCaptured = false;
+            Bot::idx = 0;
+            Bot::lastFrame = -1;
+            Bot::fixStarted = false;
+            s.restartSerial++;
+            s.handlingDeath = false;
+        });
     }
 }
 
@@ -1151,7 +1580,8 @@ class $modify(BotPlayLayer, PlayLayer) {
         PlayLayer::postUpdate(dt);
         if (Bot::simulating) return;
         if (!Bot::generating) Bot::applyTimeScale();
-        bool active = Bot::botActive();
+        if (!Bot::generating) GatoPathFinder::onFrame(this, Bot::frameOf(this));
+        bool active = Bot::botActive() || GatoPathFinder::isRunning();
 
         this->ensureClock();
 
@@ -1210,6 +1640,10 @@ class $modify(BotPlayLayer, PlayLayer) {
             PlayLayer::destroyPlayer(player, object);
             return;
         }
+        if (GatoPathFinder::isRunning() && (player == m_player1 || player == m_player2)) {
+            GatoPathFinder::onDeath(Bot::frameOf(this));
+            return;
+        }
         if (Bot::noclip) {
             bool isP1 = player == m_player1;
             bool isP2 = player == m_player2;
@@ -1226,6 +1660,7 @@ class $modify(BotPlayLayer, PlayLayer) {
     void levelComplete() {
         if (Bot::simulating) { Bot::simDone = true; return; }
         if (Bot::generating) { Bot::simDone = true; return; }
+        GatoPathFinder::onLevelComplete(Bot::frameOf(this));
         bool used = Bot::botActive();
         if (Bot::recording) {
             Bot::recording = false;
@@ -1256,6 +1691,7 @@ class $modify(BotPlayLayer, PlayLayer) {
             Notification::create("Recording stopped. Your inputs are kept: open Macro Bot in any level to Save or Play.",
                                  NotificationIcon::Info)->show();
         }
+        GatoPathFinder::stop();
         Bot::recording = false;
         Bot::autoOn = false;
         Bot::cancelGeneration();
@@ -1436,9 +1872,12 @@ static ParseStatus parseAnyMacro(fs::path const& path, std::vector<Action>& outM
         outIsInputOnly = !Bot::hasCoords(outMacro);
         return ParseStatus::Ok;
     }
-    if (ext == ".gdr2" || Bot::isGdrBinaryHeader(path)) {
-        Bot::importError = "Binary GDR/GDR2 file detected: export as .gdr.json to load in GatoBot.";
-        return ParseStatus::UnsupportedFormat;
+    if (ext == ".gdr2" || ext == ".gdr" || Bot::isGdrBinaryHeader(path)) {
+        if (!Bot::parseGdr2Binary(path, outMacro, outName)) {
+            return Bot::importError.empty() ? ParseStatus::Invalid : ParseStatus::UnsupportedFormat;
+        }
+        outIsInputOnly = true;
+        return ParseStatus::Ok;
     }
     if (Bot::endsWith(lowerFn, ".gdr.json") || ext == ".json") {
         if (!Bot::parseXdJson(path, outMacro, outName)) return ParseStatus::Invalid;
@@ -1477,7 +1916,7 @@ static void pickMacroFile() {
     geode::utils::file::FilePickOptions opts;
     opts.filters.push_back(geode::utils::file::FilePickOptions::Filter {
         .description = "Macro files",
-        .files = { "*.macro", "*.json", "*.gdr.json", "*.gdr" },
+        .files = { "*.macro", "*.json", "*.gdr.json", "*.gdr", "*.gdr2" },
     });
     geode::async::spawn(
         geode::utils::file::pick(geode::utils::file::PickMode::OpenFile, std::move(opts)),
@@ -1925,7 +2364,11 @@ protected:
         addBtn(arrowSpr(true,  .30f), menu_selector(BotPopup::onTpsPlus),  {390.f, 163.f}, 2);
         addTog(menu_selector(BotPopup::onTpsTog), Bot::tpsOn, {414.f, 163.f}, .50f, 2);
 
-        std::string mode = Bot::generating ? "Generating" : Bot::autoOn ? "Auto Macro" : Bot::recording ? "Recording" : Bot::playing ? "Playing" : "Idle";
+        addPanel(190.f, 25.f, {RCX, 134.f}, 2, 65);
+        addLabel("PathFinder", "bigFont.fnt", {248.f, 134.f}, .29f, true, 2);
+        addTog(menu_selector(BotPopup::onPathFinder), GatoPathFinder::isRunning(), {414.f, 134.f}, .50f, 2);
+
+        std::string mode = GatoPathFinder::isRunning() ? "PathFinder" : Bot::generating ? "Generating" : Bot::autoOn ? "Auto Macro" : Bot::recording ? "Recording" : Bot::playing ? "Playing" : "Idle";
         std::string nm = !Bot::macroName.empty() ? Bot::macroName : (Bot::macro.empty() ? "none" : "unsaved");
         std::string st = nm + " | " + mode;
         addPanel(190.f, 22.f, {W / 2, 22.f}, -1, 90);
@@ -1950,7 +2393,8 @@ protected:
             "<cg>Play</c>: replays the loaded macro.\n"
             "<cg>Save</c>: saves macro with coordinates.\n"
             "<cg>Inputs</c>: copies a macro as xdBot inputs in GatoBot.\n"
-            "<cg>Auto Macro</c>: simulates routes and loads the macro.",
+            "<cg>Auto Macro</c>: simulates routes and loads the macro.\n"
+            "<cg>PathFinder</c>: backtracks deaths to solve the level.",
             "OK")->show();
     }
     void onPageFlip(CCObject*) { m_curPage = (m_curPage + 1) % PAGE_COUNT; showPage(); }
@@ -1962,6 +2406,17 @@ protected:
             Bot::layoutMode ? "Layout Mode ON (re-enter level for full effect)" : "Layout Mode OFF",
             NotificationIcon::Info, 1.f
         )->show();
+    }
+    void onPathFinder(CCObject* s) {
+        bool on = !static_cast<CCMenuItemToggler*>(s)->isToggled();
+        if (!on) {
+            GatoPathFinder::stop("PathFinder stopped.");
+            return;
+        }
+        auto pl = PlayLayer::get();
+        if (!pl) return;
+        this->onClose(nullptr);
+        GatoPathFinder::start(pl);
     }
     void onSpeedTog(CCObject* s) {
         Bot::speedOn = !static_cast<CCMenuItemToggler*>(s)->isToggled();
@@ -1993,6 +2448,7 @@ protected:
         }
         auto pl = PlayLayer::get();
         if (!pl) return;
+        GatoPathFinder::stop();
         Bot::autoOn = false;
         Bot::cancelGeneration();
         Bot::macro.clear(); Bot::macroName.clear(); Bot::inputOnlyMacro = false;
@@ -2017,6 +2473,7 @@ protected:
         Bot::playing = on;
         Bot::fixStarted = false;
         if (on) {
+            GatoPathFinder::stop();
             Bot::recording = false;
             Bot::autoOn = false;
             Bot::cancelGeneration();
@@ -2061,6 +2518,7 @@ protected:
             "Do you want to continue?",
             "Cancel", "Accept", [self, pl](auto*, bool btn2) {
                 if (!btn2) return;
+                GatoPathFinder::stop();
                 self->onClose(nullptr);
                 if (auto pause = CCDirector::get()->getRunningScene()->getChildByType<PauseLayer>(0))
                     pause->onResume(nullptr);
