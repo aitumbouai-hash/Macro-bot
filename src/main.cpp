@@ -22,6 +22,7 @@
 #include <iomanip>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <unordered_set>
 
 using namespace geode::prelude;
@@ -29,6 +30,7 @@ namespace fs = std::filesystem;
 
 struct Action {
     int frame; int button; bool down; bool p1;
+    double subframe = 0.0;
     float x = 0.f, y = 0.f, rot = 0.f, yv = 0.f;
     bool fix = false;
 };
@@ -80,6 +82,24 @@ namespace Bot {
     constexpr int BASE_TPS = 240;
     constexpr int STEP_HORIZON = 90;
     constexpr int MAX_GEN_STEPS = 4000;
+
+    inline std::string toLowerCopy(std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        return s;
+    }
+    inline bool endsWith(std::string const& s, std::string const& suffix) {
+        return s.size() >= suffix.size() &&
+               s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+    }
+    inline bool isGdrBinaryHeader(fs::path const& path) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return false;
+        char hdr[3]{};
+        f.read(hdr, 3);
+        return f.gcount() == 3 && hdr[0] == 'G' && hdr[1] == 'D' && hdr[2] == 'R';
+    }
 
     static const std::unordered_set<int> s_decoIDs = {
         5, 15, 16, 17, 18, 19, 20, 21, 41, 48, 49, 50, 51, 52, 53, 54, 60, 73, 80, 85, 86, 87, 97, 106, 107,
@@ -462,10 +482,18 @@ namespace Bot {
         return true;
     }
     inline bool parseXdJson(fs::path const& path, std::vector<Action>& outMacro, std::string& outName) {
-        std::ifstream f(path);
+        std::ifstream f(path, std::ios::binary);
         if (!f) return false;
         std::stringstream ss; ss << f.rdbuf();
         std::string s = ss.str();
+
+        if (s.size() >= 3 &&
+            static_cast<unsigned char>(s[0]) == 0xEF &&
+            static_cast<unsigned char>(s[1]) == 0xBB &&
+            static_cast<unsigned char>(s[2]) == 0xBF) {
+            s.erase(0, 3);
+        }
+
         long long fps = BASE_TPS;
         readNum(s, "framerate", fps);
         if (fps <= 0) fps = BASE_TPS;
@@ -485,14 +513,26 @@ namespace Bot {
             long long fr = 0, btn = 1; bool down = true, p2 = false;
             readNum(obj, "frame", fr); readNum(obj, "btn", btn);
             readBool(obj, "down", down); readBool(obj, "2p", p2);
-            int frame = static_cast<int>(std::llround(static_cast<double>(fr) * scale));
-            m.push_back({frame, (int)btn, down, !p2});
+            double sub = 0.0;
+            auto sp = obj.find("\"subframe\"");
+            if (sp != std::string::npos) {
+                sp = obj.find(':', sp);
+                if (sp != std::string::npos) {
+                    try { sub = std::stod(obj.substr(sp + 1)); } catch (...) { sub = 0.0; }
+                }
+            }
+            int frame = static_cast<int>(std::llround((static_cast<double>(fr) + sub) * scale));
+            Action act{frame, static_cast<int>(btn), down, !p2};
+            act.subframe = sub;
+            m.push_back(act);
             p = b + 1;
         }
         if (m.empty()) return false;
         std::sort(m.begin(), m.end(), [](auto& x, auto& y){ return x.frame < y.frame; });
         auto fn = path.filename().string();
-        if (fn.size() > 9 && fn.substr(fn.size() - 9) == ".gdr.json") fn = fn.substr(0, fn.size() - 9);
+        std::string lower = toLowerCopy(fn);
+        if (endsWith(lower, ".gdr.json")) fn = fn.substr(0, fn.size() - 9);
+        else fn = path.stem().string();
         outName = clean(fn);
         if (outName.empty()) outName = "imported";
         outMacro = std::move(m);
@@ -500,15 +540,21 @@ namespace Bot {
     }
 
     inline bool loadFromPath(fs::path const& p, std::vector<Action>& outMacro, std::string& outName, bool* outIsXdJson = nullptr) {
+        importError.clear();
         if (outIsXdJson) *outIsXdJson = false;
         auto fn = p.filename().string();
-        std::string lower = fn;
-        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c){ return (char)std::tolower(c); });
-        if (lower.size() > 9 && lower.substr(lower.size() - 9) == ".gdr.json") {
+        std::string lower = toLowerCopy(fn);
+        std::string ext = toLowerCopy(p.extension().string());
+
+        if (ext == ".gdr2" || isGdrBinaryHeader(p)) {
+            importError = "Binary GDR/GDR2 file is not supported directly yet; export as .gdr.json.";
+            return false;
+        }
+        if (endsWith(lower, ".gdr.json") || ext == ".json") {
             if (outIsXdJson) *outIsXdJson = true;
             return parseXdJson(p, outMacro, outName);
         }
-        if (p.extension() == ".macro") {
+        if (ext == ".macro") {
             std::ifstream f(p);
             if (!f) return false;
             if (!readMacroStream(f, outMacro)) return false;
@@ -525,12 +571,12 @@ namespace Bot {
             if (!e.is_regular_file(ec)) continue;
             auto p = e.path();
             auto fn = p.filename().string();
-            std::string lower = fn;
-            std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c){ return (char)std::tolower(c); });
-            if (p.extension() == ".macro") {
+            std::string lower = toLowerCopy(fn);
+            std::string ext = toLowerCopy(p.extension().string());
+            if (ext == ".macro") {
                 r.push_back({p.stem().string(), p});
-            } else if (!coordsOnly && lower.size() > 9 && lower.substr(lower.size() - 9) == ".gdr.json") {
-                std::string stem = fn.substr(0, fn.size() - 9);
+            } else if (!coordsOnly && (endsWith(lower, ".gdr.json") || ext == ".json")) {
+                std::string stem = endsWith(lower, ".gdr.json") ? fn.substr(0, fn.size() - 9) : p.stem().string();
                 r.push_back({stem + " [Inputs]", p});
             }
         }
@@ -1373,8 +1419,9 @@ enum class ParseStatus { Ok, UnsupportedFormat, Invalid };
 static ParseStatus parseAnyMacro(fs::path const& path, std::vector<Action>& outMacro, std::string& outName, bool& outIsInputOnly) {
     Bot::importError.clear();
     outIsInputOnly = false;
-    auto ext = path.extension().string();
-    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+    std::string lowerFn = Bot::toLowerCopy(path.filename().string());
+    std::string ext = Bot::toLowerCopy(path.extension().string());
+
     if (ext == ".macro") {
         std::ifstream f(path);
         if (!f) {
@@ -1389,11 +1436,11 @@ static ParseStatus parseAnyMacro(fs::path const& path, std::vector<Action>& outM
         outIsInputOnly = !Bot::hasCoords(outMacro);
         return ParseStatus::Ok;
     }
-    if (ext == ".gdr2") {
-        Bot::importError = "This is the newer GDR2 format, which is not supported yet.";
+    if (ext == ".gdr2" || Bot::isGdrBinaryHeader(path)) {
+        Bot::importError = "Binary GDR/GDR2 file detected: export as .gdr.json to load in GatoBot.";
         return ParseStatus::UnsupportedFormat;
     }
-    if (ext == ".json") {
+    if (Bot::endsWith(lowerFn, ".gdr.json") || ext == ".json") {
         if (!Bot::parseXdJson(path, outMacro, outName)) return ParseStatus::Invalid;
         outIsInputOnly = true;
         return ParseStatus::Ok;
@@ -1428,12 +1475,10 @@ static void applyOrWarnNoCoords(std::vector<Action> m, std::string const& name, 
 
 static void pickMacroFile() {
     geode::utils::file::FilePickOptions opts;
-#ifndef GEODE_IS_ANDROID
     opts.filters.push_back(geode::utils::file::FilePickOptions::Filter {
         .description = "Macro files",
-        .files = { "*.macro", "*.json" },
+        .files = { "*.macro", "*.json", "*.gdr.json", "*.gdr" },
     });
-#endif
     geode::async::spawn(
         geode::utils::file::pick(geode::utils::file::PickMode::OpenFile, std::move(opts)),
         [](geode::utils::file::PickResult result) {
@@ -1668,7 +1713,8 @@ protected:
             if (Bot::loadFromPath(p, loaded, name, &isXdJson)) {
                 applyOrWarnNoCoords(std::move(loaded), name, false, isXdJson);
             } else {
-                FLAlertLayer::create("Macro Bot", "Could not load the macro.", "OK")->show();
+                auto err = Bot::importError.empty() ? "Could not load the macro." : Bot::importError;
+                FLAlertLayer::create("Macro Bot", err.c_str(), "OK")->show();
             }
             return;
         }
@@ -1825,7 +1871,6 @@ protected:
         addBtn(arrowSpr(false, .46f), menu_selector(BotPopup::onPagePrev), {250.f, 228.f});
         addBtn(arrowSpr(true,  .46f), menu_selector(BotPopup::onPageFlip), {420.f, 228.f});
 
-        // Pagina 0: HACKS
         addLabel("HACKS", "goldFont.fnt", {RCX, 228.f}, .56f, false, 0);
 
         addPanel(190.f, 25.f, {RCX, 192.f}, 0, 65);
@@ -1848,7 +1893,6 @@ protected:
         fitLabel(tip, 188.f, .24f);
         tip->setOpacity(175);
 
-        // Pagina 1: SETTINGS (sin More Settings)
         addLabel("SETTINGS", "goldFont.fnt", {RCX, 228.f}, .56f, false, 1);
         struct Row { char const* text; char const* key; bool def; };
         Row rows[] = {
@@ -1868,7 +1912,6 @@ protected:
             y -= 24.f;
         }
 
-        // Pagina 2: EXTRAS (Layout Mode + TPS Bypass)
         addLabel("EXTRAS", "goldFont.fnt", {RCX, 228.f}, .56f, false, 2);
 
         addPanel(190.f, 25.f, {RCX, 192.f}, 2, 65);
