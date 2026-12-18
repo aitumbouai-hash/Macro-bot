@@ -1,7 +1,6 @@
 #pragma once
 
 #include <Geode/Geode.hpp>
-#include <Geode/ui/Popup.hpp>
 #include <string>
 #include <vector>
 
@@ -92,16 +91,17 @@ inline const std::vector<XdSettingsPage>& getXdSettingsPages() {
     return pages;
 }
 
-class GatoXdMenuLayer : public geode::Popup {
+class GatoXdMenuLayer : public cocos2d::CCLayer {
 public:
     static GatoXdMenuLayer* create();
     static GatoXdMenuLayer* open(bool instant = false);
 
-protected:
-    bool setup() override;
-    void onClose(cocos2d::CCObject* sender) override;
+    bool init() override;
+    void close(cocos2d::CCObject* sender = nullptr);
 
 private:
+    cocos2d::CCLayerColor* m_backdrop = nullptr;
+    cocos2d::extension::CCScale9Sprite* m_bgSprite = nullptr;
     cocos2d::CCMenu* m_rootMenu = nullptr;
     std::vector<cocos2d::CCNode*> m_pageNodes;
     std::vector<cocos2d::CCSprite*> m_pageDots;
@@ -131,6 +131,7 @@ private:
     void loadSettingRow(const XdSettingEntry& entry, float yPos);
     void updateDots();
 
+    void onClose(cocos2d::CCObject* sender);
     void onPageTurn(cocos2d::CCObject* sender);
     void onToggleSetting(cocos2d::CCObject* sender);
     void onToggleRecord(cocos2d::CCObject* sender);
