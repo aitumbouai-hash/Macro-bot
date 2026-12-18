@@ -1323,6 +1323,28 @@ static CCNode* makeTrashIcon() {
     return box;
 }
 
+static CCNode* makeFolderIcon() {
+    if (auto spr = frameIcon("folderIcon_001.png", .52f)) return spr;
+    const float R = 15.f;
+    auto box = CCNode::create();
+    box->setContentSize({R * 2, R * 2});
+    box->setAnchorPoint({.5f, .5f});
+    auto d = CCDrawNode::create();
+    ccColor4F outline = {0.06f, 0.06f, 0.08f, 1.f};
+    ccColor4F goldDark = {0.68f, 0.46f, 0.05f, 1.f};
+    ccColor4F gold = {0.96f, 0.78f, 0.16f, 1.f};
+    ccColor4F goldLight = {1.f, 0.90f, 0.35f, 1.f};
+    CCPoint c = {R, R};
+    d->drawDot(c, R, outline);
+    d->drawDot(c, R - 1.6f, goldDark);
+    CCPoint tab[4] = {{6.5f, 16.5f}, {14.5f, 16.5f}, {16.2f, 19.5f}, {6.5f, 19.5f}};
+    d->drawPolygon(tab, 4, goldLight, .6f, outline);
+    CCPoint body[4] = {{5.8f, 7.2f}, {24.2f, 7.2f}, {23.2f, 17.5f}, {6.8f, 17.5f}};
+    d->drawPolygon(body, 4, gold, .7f, outline);
+    box->addChild(d);
+    return box;
+}
+
 static CCNode* makeGearIcon() {
     if (auto spr = frameIcon("GJ_optionsBtn_001.png", .52f)) return spr;
     const float S = 28.f;
@@ -1784,13 +1806,17 @@ protected:
         addLabel("TOOLS", "goldFont.fnt", {LCX, 127.f}, .48f);
 
         addRow({
-            {mkSpr(Bot::autoOn ? "Stop Auto" : "Auto Macro", 84, "GJ_button_02.png", 20.f, .42f), menu_selector(BotPopup::onAuto)},
-            {mkSpr("Import File", 84, "GJ_button_01.png", 20.f, .42f), menu_selector(BotPopup::onImport)},
-        }, LCX, 101.f, 8.f, LCW - 16.f);
+            {mkSpr(Bot::autoOn ? "Stop Auto" : "Auto Macro", 168, "GJ_button_02.png", 20.f, .42f), menu_selector(BotPopup::onAuto)},
+        }, LCX, 101.f, 0.f, LCW - 16.f);
+
+        CCNode* folder = makeFolderIcon();
+        fitTo(folder, 26.f);
+        addBtn(folder, menu_selector(BotPopup::onImport), {LCX - 78.f, 66.f});
 
         addRow({
-            {mkSpr("Inputs", 110, "GJ_button_02.png", 20.f, .42f), menu_selector(BotPopup::onCopyInputs)},
-        }, LCX, 66.f, 0.f, LCW - 16.f);
+            {mkSpr("Coords", 60, "GJ_button_01.png", 20.f, .42f), menu_selector(BotPopup::onSave)},
+            {mkSpr("Inputs", 60, "GJ_button_02.png", 20.f, .42f), menu_selector(BotPopup::onCopyInputs)},
+        }, LCX + 18.f, 66.f, 8.f, LCW - 56.f);
 
         addPanel(214.f, 204.f, {RCX, 146.f}, -1, 95);
         m_dots = CCDrawNode::create();
@@ -1822,7 +1848,7 @@ protected:
         fitLabel(tip, 188.f, .24f);
         tip->setOpacity(175);
 
-        // Pagina 1: SETTINGS
+        // Pagina 1: SETTINGS (sin More Settings)
         addLabel("SETTINGS", "goldFont.fnt", {RCX, 228.f}, .56f, false, 1);
         struct Row { char const* text; char const* key; bool def; };
         Row rows[] = {
@@ -1841,9 +1867,6 @@ protected:
             t->setUserObject("key", CCString::create(r.key));
             y -= 24.f;
         }
-        addRow({
-            {mkSpr("More Settings", 104, "GJ_button_04.png", 18.f, .42f), menu_selector(BotPopup::onMoreSettings)},
-        }, RCX, 65.f, 0.f, 190.f, 1);
 
         // Pagina 2: EXTRAS (Layout Mode + TPS Bypass)
         addLabel("EXTRAS", "goldFont.fnt", {RCX, 228.f}, .56f, false, 2);
