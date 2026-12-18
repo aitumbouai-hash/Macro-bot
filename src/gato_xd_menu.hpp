@@ -92,7 +92,7 @@ inline const std::vector<XdSettingsPage>& getXdSettingsPages() {
     return pages;
 }
 
-class GatoXdMenuLayer : public geode::Popup<> {
+class GatoXdMenuLayer : public geode::Popup {
 public:
     static GatoXdMenuLayer* create();
     static GatoXdMenuLayer* open(bool instant = false);
