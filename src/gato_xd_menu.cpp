@@ -12,7 +12,7 @@ namespace {
 
 GatoXdMenuLayer* GatoXdMenuLayer::create() {
     auto ret = new GatoXdMenuLayer();
-    if (ret && ret->initAnchored(440.f, 290.f, "GJ_square01.png")) {
+    if (ret && ret->init()) {
         ret->autorelease();
         return ret;
     }
@@ -21,22 +21,27 @@ GatoXdMenuLayer* GatoXdMenuLayer::create() {
 }
 
 GatoXdMenuLayer* GatoXdMenuLayer::open(bool instant) {
+    auto scene = CCDirector::sharedDirector()->getRunningScene();
+    if (!scene) return nullptr;
+
     auto layer = create();
     if (!layer) return nullptr;
-    layer->m_noElasticity = instant;
-    layer->show();
+
+    layer->setZOrder(999);
+    scene->addChild(layer);
+
+    if (!instant && layer->m_bgSprite) {
+        layer->m_bgSprite->setScale(0.85f);
+        layer->m_bgSprite->runAction(
+            CCEaseBackOut::create(CCScaleTo::create(0.2f, 1.f))
+        );
+    }
     return layer;
 }
 
 void GatoXdMenuLayer::applyTranslucentStyle() {
     if (m_bgSprite) {
         m_bgSprite->setOpacity(175);
-    }
-    if (m_closeBtn) {
-        m_closeBtn->setPosition(m_closeBtn->getPosition() + ccp(-6.75f, 6.75f));
-        if (auto normal = m_closeBtn->getNormalImage()) {
-            normal->setScale(0.575f);
-        }
     }
 }
 
@@ -353,9 +358,43 @@ void GatoXdMenuLayer::updateDots() {
     }
 }
 
-bool GatoXdMenuLayer::setup() {
+bool GatoXdMenuLayer::init() {
+    if (!CCLayer::init()) return false;
+
+    auto winSize = CCDirector::sharedDirector()->getWinSize();
+    setContentSize(winSize);
+    setTouchEnabled(true);
+    setKeypadEnabled(true);
+
+    m_backdrop = CCLayerColor::create({0, 0, 0, 140});
+    if (m_backdrop) {
+        addChild(m_backdrop);
+    }
+
+    m_bgSprite = cocos2d::extension::CCScale9Sprite::create("GJ_square01.png");
+    if (m_bgSprite) {
+        m_bgSprite->setContentSize({440.f, 290.f});
+        m_bgSprite->setPosition(winSize / 2.f);
+        addChild(m_bgSprite);
+    }
+
     m_rootMenu = CCMenu::create();
-    m_mainLayer->addChild(m_rootMenu);
+    if (m_rootMenu) {
+        m_rootMenu->setPosition(winSize / 2.f);
+        addChild(m_rootMenu);
+
+        auto closeSpr = CCSprite::createWithSpriteFrameName("GJ_closeBtn_001.png");
+        if (closeSpr) {
+            closeSpr->setScale(0.575f);
+            auto closeBtn = CCMenuItemSpriteExtra::create(
+                closeSpr,
+                this,
+                menu_selector(GatoXdMenuLayer::onClose)
+            );
+            closeBtn->setPosition({213.25f, 151.75f});
+            m_rootMenu->addChild(closeBtn);
+        }
+    }
 
     applyTranslucentStyle();
     buildPanelFrames();
@@ -374,12 +413,16 @@ bool GatoXdMenuLayer::setup() {
     return true;
 }
 
-void GatoXdMenuLayer::onClose(cocos2d::CCObject* sender) {
+void GatoXdMenuLayer::close(cocos2d::CCObject*) {
     Mod::get()->setSavedValue("gato_xd_page", m_currentPage);
     if (m_cursorWasHidden && PlayLayer::get()) {
         PlatformToolbox::hideCursor();
     }
-    Popup::onClose(sender);
+    removeFromParentAndCleanup(true);
+}
+
+void GatoXdMenuLayer::onClose(cocos2d::CCObject* sender) {
+    close(sender);
 }
 
 void GatoXdMenuLayer::onPageTurn(cocos2d::CCObject* sender) {
