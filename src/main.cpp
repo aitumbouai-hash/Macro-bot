@@ -5,9 +5,12 @@
 #include <Geode/modify/PauseLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
+#include <Geode/modify/GameObject.hpp>
 #include <Geode/modify/GJGameLevel.hpp>
 #include <Geode/modify/EndLevelLayer.hpp>
 #include <Geode/modify/CCScheduler.hpp>
+#include <Geode/modify/FMODAudioEngine.hpp>
+#include <fmod.hpp>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -18,6 +21,8 @@
 #include <cstdint>
 #include <iomanip>
 #include <iterator>
+#include <limits>
+#include <unordered_set>
 
 using namespace geode::prelude;
 namespace fs = std::filesystem;
@@ -30,106 +35,6 @@ struct Action {
 struct Ev { int off; bool down; };
 struct ThemeInfo { char const* tex; bool tinted; ccColor3B color; };
 
-struct MP {
-    char t = 'n';
-    long long i = 0;
-    double f = 0.0;
-    std::string s;
-    std::vector<MP> a;
-    std::vector<std::string> keys;
-    std::vector<MP> vals;
-    double num() const { return t == 'f' ? f : static_cast<double>(i); }
-    bool truthy() const { return (t == 'b' || t == 'i') && i != 0; }
-    MP const* get(std::string const& k) const {
-        for (size_t n = 0; n < keys.size(); n++) if (keys[n] == k) return &vals[n];
-        return nullptr;
-    }
-};
-struct MPReader {
-    unsigned char const* d;
-    size_t n;
-    size_t p = 0;
-    bool ok = true;
-
-    unsigned long long rd(int bytes) {
-        if (p + static_cast<size_t>(bytes) > n) { ok = false; return 0; }
-        unsigned long long v = 0;
-        for (int k = 0; k < bytes; k++) v = (v << 8) | d[p++];
-        return v;
-    }
-    void skip(size_t len) {
-        if (p + len > n) { ok = false; return; }
-        p += len;
-    }
-    void readStr(size_t len, std::string& out) {
-        if (p + len > n) { ok = false; return; }
-        out.assign(reinterpret_cast<char const*>(d) + p, len);
-        p += len;
-    }
-    void readArr(MP& v, size_t cnt, int depth) {
-        if (cnt > n - p) { ok = false; return; }
-        v.t = 'a';
-        for (size_t k = 0; k < cnt && ok; k++) v.a.push_back(parse(depth + 1));
-    }
-    void readMap(MP& v, size_t cnt, int depth) {
-        if (cnt > (n - p) / 2) { ok = false; return; }
-        v.t = 'm';
-        for (size_t k = 0; k < cnt && ok; k++) {
-            MP key = parse(depth + 1);
-            MP val = parse(depth + 1);
-            v.keys.push_back(key.t == 's' ? key.s : std::string());
-            v.vals.push_back(std::move(val));
-        }
-    }
-    MP parse(int depth = 0) {
-        MP v;
-        if (!ok || depth > 24 || p >= n) { ok = false; return v; }
-        unsigned char b = d[p++];
-        if (b <= 0x7f) { v.t = 'i'; v.i = b; }
-        else if (b >= 0xe0) { v.t = 'i'; v.i = static_cast<signed char>(b); }
-        else if ((b & 0xf0) == 0x80) readMap(v, b & 0x0f, depth);
-        else if ((b & 0xf0) == 0x90) readArr(v, b & 0x0f, depth);
-        else if ((b & 0xe0) == 0xa0) { v.t = 's'; readStr(b & 0x1f, v.s); }
-        else {
-            switch (b) {
-                case 0xc0: break;
-                case 0xc2: v.t = 'b'; v.i = 0; break;
-                case 0xc3: v.t = 'b'; v.i = 1; break;
-                case 0xc4: skip(static_cast<size_t>(rd(1))); break;
-                case 0xc5: skip(static_cast<size_t>(rd(2))); break;
-                case 0xc6: skip(static_cast<size_t>(rd(4))); break;
-                case 0xca: {
-                    uint32_t u = static_cast<uint32_t>(rd(4));
-                    float fl; std::memcpy(&fl, &u, 4);
-                    v.t = 'f'; v.f = fl; break;
-                }
-                case 0xcb: {
-                    uint64_t u = rd(8);
-                    double dd; std::memcpy(&dd, &u, 8);
-                    v.t = 'f'; v.f = dd; break;
-                }
-                case 0xcc: v.t = 'i'; v.i = static_cast<long long>(rd(1)); break;
-                case 0xcd: v.t = 'i'; v.i = static_cast<long long>(rd(2)); break;
-                case 0xce: v.t = 'i'; v.i = static_cast<long long>(rd(4)); break;
-                case 0xcf: v.t = 'i'; v.i = static_cast<long long>(rd(8)); break;
-                case 0xd0: v.t = 'i'; v.i = static_cast<int8_t>(rd(1)); break;
-                case 0xd1: v.t = 'i'; v.i = static_cast<int16_t>(rd(2)); break;
-                case 0xd2: v.t = 'i'; v.i = static_cast<int32_t>(rd(4)); break;
-                case 0xd3: v.t = 'i'; v.i = static_cast<int64_t>(rd(8)); break;
-                case 0xd9: { size_t l = static_cast<size_t>(rd(1)); v.t = 's'; readStr(l, v.s); break; }
-                case 0xda: { size_t l = static_cast<size_t>(rd(2)); v.t = 's'; readStr(l, v.s); break; }
-                case 0xdb: { size_t l = static_cast<size_t>(rd(4)); v.t = 's'; readStr(l, v.s); break; }
-                case 0xdc: readArr(v, static_cast<size_t>(rd(2)), depth); break;
-                case 0xdd: readArr(v, static_cast<size_t>(rd(4)), depth); break;
-                case 0xde: readMap(v, static_cast<size_t>(rd(2)), depth); break;
-                case 0xdf: readMap(v, static_cast<size_t>(rd(4)), depth); break;
-                default: ok = false; break;
-            }
-        }
-        return v;
-    }
-};
-
 struct MacroEntry {
     std::string displayName;
     fs::path fullPath;
@@ -138,6 +43,7 @@ struct MacroEntry {
 namespace Bot {
     inline std::vector<Action> macro;
     inline std::string macroName;
+    inline bool inputOnlyMacro = false;
     inline bool recording = false;
     inline bool playing = false;
     inline bool injecting = false;
@@ -149,9 +55,17 @@ namespace Bot {
     inline std::string importError;
 
     inline bool noclip = false;
+    inline int noclipDeaths = 0;
+    inline size_t noclipDeadFrames = 0;
+    inline bool noclipDeadLastFrame = false;
+    inline double noclipAccuracy = 100.0;
+
+    inline bool layoutMode = false;
+
     inline bool speedOn = false;
     inline bool tpsOn = false;
     inline int tpsValue = 240;
+    inline double extraDelta = 0.0;
 
     inline bool autoOn = false;
     inline bool generating = false;
@@ -167,21 +81,237 @@ namespace Bot {
     constexpr int STEP_HORIZON = 90;
     constexpr int MAX_GEN_STEPS = 4000;
 
+    static const std::unordered_set<int> s_decoIDs = {
+        5, 15, 16, 17, 18, 19, 20, 21, 41, 48, 49, 50, 51, 52, 53, 54, 60, 73, 80, 85, 86, 87, 97, 106, 107,
+        110, 113, 114, 115, 120, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 136, 137, 138, 139,
+        148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 180, 181, 182, 190, 211, 222, 223, 224, 225,
+        226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 245, 246, 259, 266,
+        273, 277, 278, 279, 280, 281, 282, 283, 284, 285, 296, 297, 324, 325, 358, 373, 374, 375, 376, 377, 378,
+        394, 395, 396, 405, 406, 407, 408, 409, 410, 411, 412, 413, 414, 419, 420, 448, 449, 450, 451, 452, 453,
+        454, 455, 456, 457, 460, 472, 473, 474, 476, 477, 478, 479, 480, 481, 482, 485, 486, 487, 488, 489, 490,
+        491, 494, 495, 496, 497, 498, 499, 500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511, 512, 513,
+        514, 515, 516, 517, 518, 519, 520, 521, 522, 523, 524, 525, 526, 527, 528, 529, 530, 531, 532, 533, 534,
+        535, 536, 537, 538, 539, 540, 541, 542, 543, 544, 545, 546, 547, 548, 549, 550, 551, 552, 553, 554, 555,
+        556, 557, 558, 559, 560, 561, 562, 563, 564, 565, 566, 567, 568, 569, 570, 571, 572, 573, 574, 575, 576,
+        577, 578, 579, 580, 581, 582, 583, 584, 585, 586, 587, 588, 589, 590, 591, 592, 593, 594, 595, 596, 597,
+        598, 599, 600, 601, 602, 603, 604, 605, 606, 607, 608, 609, 610, 611, 612, 613, 614, 615, 616, 617, 618,
+        619, 620, 621, 622, 623, 624, 625, 626, 627, 628, 629, 630, 631, 632, 633, 634, 635, 636, 637, 638, 639,
+        640, 641, 642, 643, 644, 645, 646, 647, 648, 649, 650, 653, 654, 655, 656, 657, 658, 659, 668, 669, 670,
+        671, 672, 681, 682, 683, 684, 685, 686, 687, 688, 689, 690, 691, 692, 693, 694, 695, 696, 697, 698, 699,
+        700, 701, 702, 703, 704, 705, 706, 707, 708, 713, 714, 715, 716, 719, 721, 722, 723, 724, 730, 731, 732,
+        733, 734, 735, 736, 738, 739, 752, 753, 754, 755, 756, 757, 758, 759, 762, 763, 764, 765, 766, 767, 769,
+        770, 771, 772, 773, 774, 775, 807, 808, 809, 810, 811, 812, 813, 814, 815, 816, 817, 818, 819, 820, 821,
+        822, 823, 824, 825, 826, 827, 828, 829, 830, 831, 832, 833, 841, 842, 843, 844, 845, 846, 847, 848, 850,
+        853, 854, 855, 856, 857, 859, 861, 862, 863, 867, 868, 869, 870, 871, 872, 873, 874, 877, 878, 880, 881,
+        882, 883, 884, 885, 888, 889, 890, 891, 893, 894, 895, 896, 902, 903, 904, 905, 906, 907, 908, 909, 910,
+        911, 916, 917, 920, 921, 923, 924, 925, 926, 927, 928, 929, 930, 931, 932, 933, 934, 935, 936, 937, 938,
+        939, 940, 941, 942, 943, 944, 945, 946, 947, 948, 949, 950, 951, 952, 953, 954, 955, 956, 957, 958, 959,
+        960, 961, 964, 965, 966, 967, 968, 969, 970, 971, 972, 973, 974, 975, 976, 977, 980, 981, 982, 983, 984,
+        985, 986, 987, 988, 990, 992, 997, 998, 999, 1000, 1001, 1002, 1003, 1004, 1005, 1009, 1010, 1011, 1012,
+        1013, 1014, 1015, 1016, 1017, 1018, 1019, 1020, 1021, 1024, 1025, 1026, 1027, 1028, 1029, 1030, 1031, 1032,
+        1033, 1034, 1035, 1036, 1037, 1038, 1039, 1040, 1041, 1042, 1043, 1044, 1045, 1046, 1047, 1048, 1050, 1051,
+        1052, 1053, 1054, 1055, 1056, 1057, 1058, 1059, 1060, 1061, 1062, 1063, 1064, 1065, 1066, 1067, 1068, 1069,
+        1070, 1071, 1075, 1076, 1077, 1078, 1079, 1080, 1081, 1082, 1083, 1084, 1085, 1086, 1087, 1088, 1089, 1090,
+        1091, 1092, 1093, 1094, 1095, 1096, 1097, 1098, 1099, 1100, 1101, 1102, 1103, 1104, 1105, 1106, 1107, 1108,
+        1109, 1110, 1111, 1112, 1113, 1114, 1115, 1116, 1117, 1118, 1120, 1122, 1123, 1124, 1125, 1126, 1127, 1132,
+        1133, 1134, 1135, 1136, 1137, 1138, 1139, 1140, 1141, 1142, 1143, 1144, 1145, 1146, 1147, 1148, 1149, 1150,
+        1151, 1152, 1153, 1158, 1159, 1160, 1161, 1162, 1163, 1164, 1165, 1166, 1167, 1168, 1169, 1170, 1171, 1172,
+        1173, 1174, 1175, 1176, 1177, 1178, 1179, 1180, 1181, 1182, 1183, 1184, 1185, 1186, 1187, 1188, 1189, 1190,
+        1191, 1192, 1193, 1194, 1195, 1196, 1197, 1198, 1199, 1200, 1201, 1205, 1206, 1207, 1223, 1224, 1225, 1228,
+        1229, 1230, 1231, 1232, 1233, 1234, 1235, 1236, 1237, 1238, 1239, 1240, 1241, 1242, 1243, 1244, 1245, 1246,
+        1247, 1248, 1249, 1250, 1251, 1252, 1253, 1254, 1255, 1256, 1257, 1258, 1259, 1261, 1263, 1265, 1266, 1267,
+        1269, 1270, 1271, 1272, 1273, 1274, 1276, 1277, 1278, 1279, 1280, 1281, 1282, 1283, 1284, 1285, 1286, 1287,
+        1288, 1289, 1290, 1291, 1292, 1293, 1294, 1295, 1296, 1297, 1298, 1299, 1300, 1301, 1302, 1303, 1304, 1305,
+        1306, 1307, 1308, 1309, 1310, 1311, 1312, 1313, 1314, 1315, 1316, 1317, 1318, 1319, 1320, 1322, 1325, 1326,
+        1348, 1349, 1350, 1351, 1352, 1353, 1354, 1355, 1356, 1357, 1358, 1359, 1360, 1361, 1362, 1363, 1364, 1365,
+        1366, 1367, 1368, 1369, 1370, 1371, 1372, 1373, 1374, 1375, 1376, 1377, 1378, 1379, 1380, 1381, 1382, 1383,
+        1384, 1385, 1386, 1387, 1388, 1389, 1390, 1391, 1392, 1393, 1394, 1395, 1431, 1432, 1433, 1434, 1435, 1436,
+        1437, 1438, 1439, 1440, 1441, 1442, 1443, 1444, 1445, 1446, 1447, 1448, 1449, 1450, 1451, 1452, 1453, 1454,
+        1455, 1456, 1457, 1458, 1459, 1460, 1461, 1462, 1463, 1464, 1471, 1472, 1473, 1496, 1507, 1510, 1511, 1512,
+        1513, 1514, 1515, 1516, 1517, 1518, 1519, 1521, 1522, 1523, 1524, 1525, 1526, 1527, 1528, 1529, 1530, 1531,
+        1532, 1533, 1534, 1535, 1536, 1537, 1538, 1539, 1540, 1552, 1553, 1554, 1555, 1556, 1557, 1558, 1559, 1560,
+        1586, 1588, 1590, 1591, 1592, 1593, 1596, 1597, 1599, 1600, 1601, 1602, 1603, 1604, 1605, 1606, 1607, 1608,
+        1609, 1610, 1617, 1618, 1621, 1622, 1623, 1624, 1625, 1626, 1627, 1628, 1629, 1630, 1631, 1632, 1633, 1634,
+        1635, 1636, 1637, 1638, 1639, 1640, 1641, 1642, 1643, 1644, 1645, 1646, 1647, 1648, 1649, 1650, 1651, 1652,
+        1653, 1654, 1655, 1656, 1657, 1658, 1659, 1660, 1661, 1662, 1663, 1664, 1665, 1666, 1667, 1668, 1669, 1670,
+        1671, 1672, 1673, 1674, 1675, 1676, 1677, 1678, 1679, 1680, 1681, 1682, 1683, 1684, 1685, 1686, 1687, 1688,
+        1689, 1690, 1691, 1692, 1693, 1694, 1695, 1696, 1697, 1698, 1699, 1700, 1737, 1738, 1739, 1740, 1741, 1742,
+        1752, 1753, 1754, 1756, 1757, 1758, 1759, 1760, 1761, 1762, 1763, 1764, 1765, 1766, 1767, 1768, 1769, 1770,
+        1771, 1772, 1773, 1774, 1775, 1776, 1777, 1778, 1779, 1780, 1781, 1782, 1783, 1784, 1785, 1786, 1787, 1788,
+        1789, 1790, 1791, 1792, 1793, 1794, 1795, 1796, 1797, 1798, 1799, 1800, 1801, 1802, 1803, 1804, 1805, 1806,
+        1807, 1808, 1809, 1810, 1820, 1821, 1823, 1824, 1825, 1826, 1827, 1828, 1830, 1831, 1832, 1833, 1834, 1835,
+        1836, 1837, 1838, 1839, 1840, 1841, 1842, 1843, 1844, 1845, 1846, 1847, 1848, 1849, 1850, 1851, 1852, 1853,
+        1854, 1855, 1856, 1857, 1858, 1860, 1861, 1862, 1863, 1864, 1865, 1866, 1867, 1868, 1869, 1870, 1871, 1872,
+        1873, 1874, 1875, 1876, 1877, 1878, 1879, 1880, 1881, 1882, 1883, 1884, 1885, 1886, 1887, 1888, 1889, 1890,
+        1891, 1892, 1893, 1894, 1895, 1896, 1897, 1898, 1899, 1900, 1901, 1902, 1908, 1909, 1919, 1920, 1921, 1922,
+        1923, 1924, 1925, 1926, 1927, 1928, 1936, 1937, 1938, 1939, 2020, 2021, 2022, 2023, 2024, 2025, 2026, 2027,
+        2028, 2029, 2030, 2031, 2032, 2033, 2034, 2035, 2036, 2037, 2038, 2039, 2040, 2041, 2042, 2043, 2044, 2045,
+        2046, 2047, 2048, 2049, 2050, 2051, 2052, 2053, 2054, 2055, 2064, 2065, 2070, 2071, 2072, 2073, 2074, 2075,
+        2076, 2077, 2078, 2079, 2080, 2081, 2082, 2083, 2084, 2085, 2086, 2087, 2088, 2089, 2090, 2091, 2092, 2093,
+        2094, 2095, 2096, 2097, 2098, 2099, 2100, 2101, 2102, 2103, 2104, 2105, 2106, 2107, 2108, 2109, 2110, 2111,
+        2112, 2113, 2114, 2115, 2116, 2117, 2118, 2119, 2120, 2121, 2122, 2123, 2124, 2125, 2126, 2127, 2128, 2129,
+        2130, 2131, 2132, 2133, 2134, 2135, 2136, 2137, 2138, 2139, 2140, 2141, 2142, 2143, 2144, 2145, 2146, 2147,
+        2148, 2149, 2150, 2151, 2152, 2153, 2154, 2155, 2156, 2157, 2158, 2159, 2160, 2161, 2162, 2163, 2164, 2165,
+        2166, 2167, 2168, 2169, 2170, 2171, 2172, 2173, 2174, 2175, 2176, 2177, 2178, 2179, 2180, 2181, 2182, 2183,
+        2184, 2185, 2186, 2187, 2188, 2189, 2190, 2191, 2192, 2193, 2194, 2195, 2196, 2197, 2198, 2199, 2200, 2201,
+        2202, 2203, 2204, 2205, 2206, 2207, 2208, 2209, 2210, 2211, 2212, 2213, 2214, 2215, 2216, 2217, 2218, 2219,
+        2220, 2221, 2222, 2223, 2224, 2225, 2226, 2227, 2228, 2229, 2230, 2231, 2232, 2233, 2234, 2235, 2236, 2237,
+        2238, 2239, 2240, 2241, 2242, 2243, 2244, 2245, 2246, 2247, 2248, 2249, 2250, 2251, 2252, 2253, 2254, 2255,
+        2256, 2257, 2258, 2259, 2260, 2261, 2262, 2263, 2264, 2265, 2266, 2267, 2268, 2269, 2270, 2271, 2272, 2273,
+        2274, 2275, 2276, 2277, 2278, 2279, 2280, 2281, 2282, 2283, 2284, 2285, 2286, 2287, 2288, 2289, 2290, 2291,
+        2292, 2293, 2294, 2295, 2296, 2297, 2298, 2299, 2300, 2301, 2302, 2303, 2304, 2305, 2306, 2307, 2308, 2309,
+        2310, 2311, 2312, 2313, 2314, 2315, 2316, 2317, 2318, 2319, 2320, 2321, 2322, 2323, 2324, 2325, 2326, 2327,
+        2328, 2329, 2330, 2331, 2332, 2333, 2334, 2335, 2336, 2337, 2338, 2339, 2340, 2341, 2342, 2343, 2344, 2345,
+        2346, 2347, 2348, 2349, 2350, 2351, 2352, 2353, 2354, 2355, 2356, 2357, 2358, 2359, 2360, 2361, 2362, 2363,
+        2364, 2365, 2366, 2367, 2368, 2369, 2370, 2371, 2372, 2373, 2374, 2375, 2376, 2377, 2378, 2379, 2380, 2381,
+        2382, 2383, 2384, 2385, 2386, 2387, 2388, 2389, 2390, 2391, 2392, 2393, 2394, 2395, 2396, 2397, 2398, 2399,
+        2400, 2401, 2402, 2403, 2404, 2405, 2406, 2407, 2408, 2409, 2410, 2411, 2412, 2413, 2414, 2415, 2416, 2417,
+        2418, 2419, 2420, 2421, 2422, 2423, 2424, 2425, 2426, 2427, 2428, 2429, 2430, 2431, 2432, 2433, 2434, 2435,
+        2436, 2437, 2438, 2439, 2440, 2441, 2442, 2443, 2444, 2445, 2446, 2447, 2448, 2449, 2450, 2451, 2452, 2453,
+        2454, 2455, 2456, 2457, 2458, 2459, 2460, 2461, 2462, 2463, 2464, 2465, 2466, 2467, 2468, 2469, 2470, 2471,
+        2472, 2473, 2474, 2475, 2476, 2477, 2478, 2479, 2480, 2481, 2482, 2483, 2484, 2485, 2486, 2487, 2488, 2489,
+        2490, 2491, 2492, 2493, 2494, 2495, 2496, 2497, 2498, 2499, 2500, 2501, 2502, 2503, 2504, 2505, 2506, 2507,
+        2508, 2509, 2510, 2511, 2512, 2513, 2514, 2515, 2516, 2517, 2518, 2519, 2520, 2521, 2522, 2523, 2524, 2525,
+        2526, 2527, 2528, 2529, 2530, 2531, 2532, 2533, 2534, 2535, 2536, 2537, 2538, 2539, 2540, 2541, 2542, 2543,
+        2544, 2545, 2546, 2547, 2548, 2549, 2550, 2551, 2552, 2553, 2554, 2555, 2556, 2557, 2558, 2559, 2560, 2561,
+        2562, 2563, 2564, 2565, 2566, 2567, 2568, 2569, 2570, 2571, 2572, 2573, 2574, 2575, 2576, 2577, 2578, 2579,
+        2580, 2581, 2582, 2583, 2584, 2585, 2586, 2587, 2588, 2589, 2590, 2591, 2592, 2593, 2594, 2595, 2596, 2597,
+        2598, 2599, 2600, 2601, 2602, 2603, 2604, 2605, 2606, 2607, 2608, 2609, 2610, 2611, 2612, 2613, 2614, 2615,
+        2616, 2617, 2618, 2619, 2620, 2621, 2622, 2623, 2624, 2625, 2626, 2627, 2628, 2629, 2630, 2631, 2632, 2633,
+        2634, 2635, 2636, 2637, 2638, 2639, 2640, 2641, 2642, 2643, 2644, 2645, 2646, 2647, 2648, 2649, 2650, 2651,
+        2652, 2653, 2654, 2655, 2656, 2657, 2658, 2659, 2660, 2661, 2662, 2663, 2664, 2665, 2666, 2667, 2668, 2669,
+        2670, 2671, 2672, 2673, 2674, 2675, 2676, 2677, 2678, 2679, 2680, 2681, 2682, 2683, 2684, 2685, 2686, 2687,
+        2688, 2689, 2690, 2691, 2692, 2693, 2694, 2695, 2696, 2697, 2698, 2699, 2700, 2703, 2704, 2708, 2709, 2710,
+        2711, 2712, 2713, 2714, 2715, 2716, 2717, 2718, 2719, 2720, 2721, 2722, 2723, 2724, 2725, 2726, 2727, 2728,
+        2729, 2730, 2731, 2732, 2733, 2734, 2735, 2736, 2737, 2738, 2739, 2740, 2741, 2742, 2743, 2744, 2745, 2746,
+        2747, 2748, 2749, 2750, 2751, 2752, 2753, 2754, 2755, 2756, 2757, 2758, 2759, 2760, 2761, 2762, 2763, 2764,
+        2765, 2766, 2767, 2768, 2769, 2770, 2773, 2776, 2777, 2778, 2779, 2780, 2781, 2782, 2783, 2784, 2785, 2786,
+        2787, 2788, 2789, 2790, 2791, 2792, 2793, 2794, 2795, 2796, 2797, 2798, 2799, 2800, 2801, 2802, 2803, 2804,
+        2805, 2806, 2807, 2838, 2839, 2840, 2841, 2842, 2843, 2844, 2845, 2846, 2847, 2848, 2849, 2850, 2851, 2852,
+        2853, 2854, 2855, 2856, 2857, 2858, 2859, 2860, 2861, 2862, 2863, 2864, 2865, 2867, 2868, 2869, 2870, 2871,
+        2872, 2873, 2874, 2875, 2876, 2877, 2878, 2879, 2880, 2881, 2882, 2883, 2884, 2885, 2886, 2887, 2888, 2889,
+        2890, 2891, 2892, 2893, 2894, 2895, 2896, 2897, 2927, 2928, 2929, 2930, 2931, 2932, 2933, 2934, 2935, 2936,
+        2937, 2938, 2939, 2940, 2941, 2942, 2943, 2944, 2945, 2946, 2947, 2948, 2949, 2950, 2951, 2952, 2953, 2954,
+        2955, 2956, 2957, 2958, 2959, 2960, 2961, 2962, 2963, 2964, 2965, 2966, 2967, 2968, 2969, 2970, 2971, 2972,
+        2973, 2974, 2975, 2976, 2977, 2978, 2979, 2980, 2981, 2982, 2983, 2984, 2985, 2986, 2987, 2988, 2989, 2990,
+        2991, 2992, 2993, 2994, 2995, 2996, 2997, 2998, 3000, 3001, 3002, 3032, 3038, 3039, 3040, 3041, 3042, 3043,
+        3044, 3045, 3046, 3047, 3048, 3049, 3050, 3051, 3052, 3053, 3054, 3055, 3056, 3057, 3058, 3059, 3060, 3061,
+        3062, 3063, 3064, 3065, 3066, 3067, 3068, 3069, 3070, 3071, 3072, 3073, 3074, 3075, 3076, 3077, 3078, 3079,
+        3080, 3081, 3082, 3083, 3084, 3085, 3086, 3087, 3088, 3089, 3090, 3091, 3092, 3093, 3094, 3095, 3096, 3097,
+        3101, 3102, 3103, 3104, 3105, 3106, 3107, 3108, 3109, 3110, 3111, 3112, 3113, 3114, 3115, 3116, 3117, 3118,
+        3119, 3120, 3121, 3122, 3123, 3124, 3125, 3126, 3127, 3128, 3129, 3130, 3131, 3132, 3133, 3134, 3135, 3136,
+        3137, 3138, 3139, 3140, 3141, 3142, 3143, 3144, 3145, 3146, 3147, 3148, 3149, 3150, 3151, 3152, 3153, 3154,
+        3155, 3156, 3157, 3158, 3159, 3160, 3161, 3162, 3163, 3164, 3165, 3166, 3167, 3168, 3169, 3170, 3171, 3172,
+        3173, 3174, 3175, 3176, 3177, 3178, 3179, 3180, 3181, 3182, 3183, 3184, 3185, 3186, 3187, 3188, 3189, 3190,
+        3191, 3192, 3193, 3194, 3195, 3196, 3197, 3198, 3199, 3200, 3201, 3202, 3203, 3204, 3205, 3206, 3207, 3208,
+        3209, 3210, 3211, 3212, 3213, 3214, 3215, 3216, 3217, 3218, 3219, 3220, 3221, 3222, 3223, 3224, 3225, 3226,
+        3227, 3228, 3229, 3230, 3231, 3232, 3233, 3234, 3235, 3236, 3237, 3238, 3239, 3240, 3241, 3242, 3243, 3244,
+        3245, 3246, 3247, 3248, 3249, 3250, 3251, 3252, 3253, 3254, 3255, 3256, 3257, 3258, 3259, 3260, 3261, 3262,
+        3263, 3264, 3265, 3266, 3267, 3268, 3269, 3270, 3271, 3272, 3273, 3274, 3275, 3276, 3277, 3278, 3279, 3280,
+        3281, 3282, 3283, 3284, 3285, 3286, 3287, 3288, 3289, 3290, 3291, 3292, 3293, 3294, 3295, 3296, 3297, 3298,
+        3299, 3300, 3301, 3302, 3303, 3304, 3305, 3306, 3307, 3308, 3309, 3310, 3311, 3312, 3313, 3314, 3315, 3316,
+        3317, 3318, 3319, 3320, 3321, 3322, 3323, 3324, 3325, 3326, 3327, 3328, 3329, 3330, 3331, 3332, 3333, 3334,
+        3335, 3336, 3337, 3338, 3339, 3340, 3341, 3342, 3343, 3344, 3345, 3346, 3347, 3348, 3349, 3350, 3351, 3352,
+        3353, 3354, 3355, 3356, 3357, 3358, 3359, 3360, 3361, 3362, 3363, 3364, 3365, 3366, 3367, 3368, 3369, 3370,
+        3371, 3372, 3373, 3374, 3375, 3376, 3377, 3378, 3379, 3380, 3381, 3382, 3383, 3384, 3385, 3386, 3387, 3388,
+        3389, 3390, 3391, 3392, 3393, 3394, 3395, 3396, 3397, 3398, 3399, 3400, 3401, 3402, 3403, 3404, 3405, 3406,
+        3407, 3408, 3409, 3410, 3411, 3412, 3413, 3414, 3415, 3416, 3417, 3418, 3419, 3420, 3421, 3422, 3423, 3424,
+        3425, 3426, 3427, 3428, 3429, 3430, 3431, 3432, 3433, 3434, 3435, 3436, 3437, 3438, 3439, 3440, 3441, 3442,
+        3443, 3444, 3445, 3446, 3447, 3448, 3449, 3450, 3451, 3452, 3453, 3454, 3455, 3456, 3457, 3458, 3459, 3460,
+        3461, 3462, 3463, 3464, 3465, 3466, 3467, 3468, 3469, 3470, 3471, 3472, 3473, 3474, 3475, 3476, 3477, 3478,
+        3479, 3480, 3481, 3482, 3483, 3484, 3485, 3486, 3487, 3488, 3489, 3490, 3491, 3492, 3493, 3494, 3495, 3496,
+        3497, 3498, 3499, 3500, 3501, 3502, 3503, 3504, 3505, 3506, 3507, 3508, 3509, 3510, 3511, 3512, 3513, 3514,
+        3515, 3516, 3517, 3518, 3519, 3520, 3521, 3522, 3523, 3524, 3525, 3526, 3527, 3528, 3529, 3530, 3531, 3532,
+        3533, 3534, 3535, 3536, 3537, 3538, 3539, 3540, 3541, 3542, 3543, 3544, 3545, 3546, 3547, 3548, 3549, 3550,
+        3551, 3552, 3553, 3554, 3555, 3556, 3557, 3558, 3559, 3560, 3561, 3562, 3563, 3564, 3565, 3566, 3567, 3568,
+        3569, 3570, 3571, 3572, 3573, 3574, 3575, 3576, 3577, 3578, 3579, 3580, 3581, 3582, 3583, 3584, 3585, 3586,
+        3587, 3588, 3589, 3590, 3591, 3592, 3593, 3594, 3595, 3596, 3597, 3598, 3599, 3621, 3622, 3623, 3624, 3625,
+        3626, 3627, 3628, 3629, 3630, 3631, 3632, 3633, 3634, 3635, 3636, 3637, 3638, 3639, 3646, 3647, 3648, 3649,
+        3650, 3651, 3652, 3653, 3654, 3656, 3657, 3658, 3659, 3700, 3701, 3702, 3703, 3704, 3705, 3706, 3707, 3708,
+        3709, 3710, 3711, 3712, 3713, 3714, 3715, 3716, 3717, 3718, 3719, 3720, 3721, 3722, 3723, 3724, 3725, 3726,
+        3727, 3728, 3729, 3730, 3731, 3732, 3733, 3734, 3735, 3736, 3737, 3738, 3739, 3740, 3741, 3742, 3743, 3744,
+        3745, 3746, 3747, 3748, 3749, 3750, 3751, 3752, 3753, 3754, 3755, 3756, 3757, 3758, 3759, 3760, 3761, 3762,
+        3763, 3764, 3765, 3766, 3767, 3768, 3769, 3770, 3771, 3772, 3773, 3774, 3775, 3776, 3777, 3778, 3779, 3780,
+        3781, 3782, 3783, 3784, 3785, 3786, 3787, 3788, 3789, 3790, 3791, 3792, 3793, 3794, 3795, 3796, 3797, 3798,
+        3799, 3801, 3802, 3803, 3804, 3805, 3806, 3807, 3808, 3809, 3810, 3811, 3812, 3813, 3814, 3815, 3816, 3817,
+        3818, 3819, 3820, 3821, 3822, 3823, 3824, 3825, 3826, 3827, 3828, 3829, 3830, 3831, 3832, 3833, 3834, 3835,
+        3836, 3837, 3838, 3839, 3840, 3841, 3842, 3843, 3844, 3845, 3846, 3847, 3848, 3849, 3850, 3851, 3852, 3853,
+        3854, 3855, 3856, 3857, 3858, 3859, 3860, 3861, 3862, 3863, 3864, 3865, 3866, 3867, 3868, 3869, 3870, 3871,
+        3872, 3873, 3874, 3875, 3876, 3877, 3878, 3879, 3880, 3881, 3882, 3883, 3884, 3885, 3886, 3887, 3888, 3889,
+        3890, 3891, 3892, 3893, 3894, 3895, 3896, 3897, 3898, 3899, 3900, 3901, 3902, 3903, 3904, 3905, 3906, 3907,
+        3908, 3909, 3910, 3911, 3912, 3913, 3914, 3915, 3916, 3917, 3918, 3919, 3920, 3921, 3922, 3923, 3924, 3925,
+        3926, 3927, 3928, 3929, 3930, 3931, 3932, 3933, 3934, 3935, 3936, 3937, 3938, 3939, 3940, 3941, 3942, 3943,
+        3944, 3945, 3946, 3947, 3948, 3949, 3950, 3951, 3952, 3953, 3954, 3955, 3956, 3957, 3958, 3959, 3960, 3961,
+        3962, 3963, 3964, 3965, 3966, 3967, 3968, 3969, 3970, 3971, 3972, 3973, 3974, 3975, 3976, 3977, 3978, 3979,
+        3980, 3981, 3982, 3983, 3984, 3985, 3986, 3987, 3988, 3989, 3990, 3991, 3992, 3993, 3994, 3995, 3996, 3997,
+        3998, 3999, 4000, 4001, 4002, 4003, 4004, 4005, 4006, 4007, 4008, 4009, 4010, 4011, 4012, 4013, 4014, 4015,
+        4016, 4017, 4018, 4019, 4020, 4021, 4022, 4023, 4024, 4025, 4026, 4027, 4028, 4029, 4030, 4031, 4032, 4033,
+        4034, 4035, 4036, 4037, 4038, 4039, 4040, 4041, 4042, 4043, 4044, 4045, 4046, 4047, 4048, 4049, 4050, 4051,
+        4052, 4053, 4054, 4055, 4056, 4057, 4058, 4059, 4060, 4061, 4062, 4063, 4064, 4065, 4066, 4067, 4068, 4069,
+        4070, 4071, 4072, 4073, 4074, 4075, 4076, 4077, 4078, 4079, 4080, 4081, 4082, 4083, 4084, 4085, 4086, 4087,
+        4088, 4089, 4090, 4091, 4092, 4093, 4094, 4095, 4096, 4097, 4098, 4099, 4100, 4101, 4102, 4103, 4104, 4105,
+        4106, 4107, 4108, 4109, 4110, 4111, 4112, 4113, 4114, 4115, 4116, 4117, 4118, 4119, 4120, 4121, 4122, 4123,
+        4124, 4125, 4126, 4127, 4128, 4129, 4130, 4131, 4132, 4133, 4134, 4135, 4136, 4137, 4138, 4139, 4140, 4141,
+        4142, 4143, 4144, 4145, 4146, 4147, 4148, 4149, 4150, 4151, 4152, 4153, 4154, 4155, 4156, 4157, 4158, 4159,
+        4160, 4161, 4162, 4163, 4164, 4165, 4166, 4167, 4168, 4169, 4170, 4171, 4172, 4173, 4174, 4175, 4176, 4177,
+        4178, 4179, 4180, 4181, 4182, 4183, 4184, 4185, 4186, 4187, 4188, 4189, 4190, 4191, 4192, 4193, 4194, 4195,
+        4196, 4197, 4198, 4199, 4200, 4201, 4202, 4203, 4204, 4205, 4206, 4207, 4208, 4209, 4210, 4211, 4212, 4213,
+        4214, 4215, 4216, 4217, 4218, 4219, 4220, 4221, 4222, 4223, 4224, 4225, 4226, 4227, 4228, 4229, 4230, 4231,
+        4232, 4233, 4234, 4235, 4236, 4237, 4238, 4239, 4240, 4241, 4242, 4243, 4244, 4245, 4246, 4247, 4248, 4249,
+        4250, 4251, 4252, 4253, 4254, 4255, 4256, 4257, 4258, 4259, 4260, 4261, 4262, 4263, 4264, 4265, 4266, 4267,
+        4268, 4269, 4270, 4271, 4272, 4273, 4274, 4275, 4276, 4277, 4278, 4279, 4280, 4281, 4282, 4283, 4284, 4285,
+        4286, 4287, 4288, 4289, 4290, 4291, 4292, 4293, 4294, 4295, 4296, 4297, 4298, 4299, 4300, 4301, 4302, 4303,
+        4304, 4305, 4306, 4307, 4308, 4309, 4310, 4311, 4312, 4313, 4314, 4315, 4316, 4317, 4318, 4319, 4320, 4321,
+        4322, 4323, 4324, 4325, 4326, 4327, 4328, 4329, 4330, 4331, 4332, 4333, 4334, 4335, 4336, 4337, 4338, 4339,
+        4340, 4341, 4342, 4343, 4344, 4345, 4346, 4347, 4348, 4349, 4350, 4351, 4352, 4353, 4354, 4355, 4356, 4357,
+        4358, 4359, 4360, 4361, 4362, 4363, 4364, 4365, 4366, 4367, 4368, 4369, 4370, 4371, 4372, 4373, 4374, 4375,
+        4376, 4377, 4378, 4379, 4380, 4381, 4382, 4383, 4384, 4385
+    };
+    static const std::unordered_set<int> s_objectFilter = {
+        16, 17, 221, 743, 744, 899, 900, 915, 1006, 32, 33, 29, 30, 104, 105, 717, 718, 1007, 1520, 2903,
+        3029, 3030, 3031, 2999, 3606, 3612, 3009, 3010, 3014, 3015, 3021, 3020, 1818, 1819, 1612, 1613, 3608
+    };
+
     inline double speedValue() {
         return std::clamp(Mod::get()->getSettingValue<double>("speed-value"), 0.05, 2.0);
     }
-    inline bool speedActive() { return speedOn && !simulating && !generating && std::abs(speedValue() - 1.0) > 0.001; }
+    inline bool speedActive() {
+        return speedOn && !simulating && !generating && std::abs(speedValue() - 1.0) > 0.001;
+    }
+
+    inline void applyMusicPitch(float scale) {
+        auto engine = FMODAudioEngine::sharedEngine();
+        if (!engine || !engine->m_system) return;
+        FMOD::ChannelGroup* master = nullptr;
+        if (engine->m_system->getMasterChannelGroup(&master) == FMOD_OK && master) {
+            master->setPitch(scale);
+        }
+    }
+
     inline void applyTimeScale(CCScheduler* sch = nullptr) {
         if (!sch) sch = CCDirector::get()->getScheduler();
         if (!sch) return;
         float target = speedActive() ? static_cast<float>(speedValue()) : 1.f;
         if (std::abs(sch->getTimeScale() - target) > 0.0001f) sch->setTimeScale(target);
+        applyMusicPitch(target);
     }
     inline void resetTimeScale(CCScheduler* sch = nullptr) {
         if (!sch) sch = CCDirector::get()->getScheduler();
         if (sch && std::abs(sch->getTimeScale() - 1.f) > 0.0001f) sch->setTimeScale(1.f);
+        applyMusicPitch(1.f);
     }
-    inline bool botActive() { return recording || playing || autoOn || generating || noclip || speedActive() || tpsOn; }
+
+    inline void resetNoclipStats() {
+        noclipDeaths = 0;
+        noclipDeadFrames = 0;
+        noclipDeadLastFrame = false;
+        noclipAccuracy = 100.0;
+    }
+
+    inline bool botActive() {
+        return recording || playing || autoOn || generating ||
+               (noclip && noclipDeaths > 0) || speedActive() || tpsOn;
+    }
     inline bool setB(char const* key) {
         if (Mod::get()->hasSetting(key)) return Mod::get()->getSettingValue<bool>(key);
         return false;
@@ -259,12 +389,12 @@ namespace Bot {
         return !m.empty();
     }
     inline bool hasCoords(std::vector<Action> const& m) {
-        for (auto const& a : m) {
-            if (a.fix) return true;
-        }
+        for (auto const& a : m) if (a.fix) return true;
         return false;
     }
-    inline void applyLoadedMacro(std::vector<Action> m, std::string const& name) {
+    inline void applyLoadedMacro(std::vector<Action> m, std::string const& name, bool forceInputOnly = false) {
+        bool coords = hasCoords(m);
+        inputOnlyMacro = forceInputOnly || !coords;
         macro = std::move(m);
         idx = 0;
         lastFrame = -1;
@@ -285,7 +415,7 @@ namespace Bot {
         std::ofstream f(outPath);
         if (!f) return false;
         int last = list.empty() ? 0 : list.back().frame;
-        f << "{\"author\":\"\",\"botInfo\":{\"name\":\"Macro Bot\",\"version\":\"1.5.0\"},"
+        f << "{\"author\":\"\",\"botInfo\":{\"name\":\"GatoBot\",\"version\":\"1.5.0\"},"
           << "\"description\":\"\",\"duration\":" << (last / static_cast<double>(BASE_TPS)) << ",\"gameVersion\":2.2091,"
           << "\"framerate\":" << static_cast<double>(BASE_TPS) << ".0,\"inputs\":[";
         for (size_t i = 0; i < list.size(); i++) {
@@ -303,19 +433,14 @@ namespace Bot {
         if (n.empty()) return false;
         if (!writeCoordsMacroFile(dir() / (n + ".macro"), macro)) return false;
         macroName = n;
-        return true;
-    }
-    inline bool saveInputsXd(std::string const& name) {
-        auto n = clean(name);
-        if (n.empty()) return false;
-        if (!writeXdInputsFile(dir() / (n + ".gdr.json"), n, macro)) return false;
-        macroName = n;
+        inputOnlyMacro = false;
         return true;
     }
     inline bool removeEntry(fs::path const& p) {
         std::error_code ec;
         return fs::remove(p, ec);
     }
+
     inline bool readNum(std::string const& obj, std::string const& key, long long& out) {
         auto p = obj.find("\"" + key + "\"");
         if (p == std::string::npos) return false;
@@ -373,53 +498,14 @@ namespace Bot {
         outMacro = std::move(m);
         return true;
     }
-    inline bool parseGdrBinary(fs::path const& path, std::vector<Action>& outMacro, std::string& outName) {
-        std::ifstream f(path, std::ios::binary);
-        if (!f) return false;
-        std::vector<unsigned char> buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        if (buf.size() < 4) return false;
-        if (buf[0] == 'G' && buf[1] == 'D' && buf[2] == 'R') {
-            importError = "This is the newer GDR2 format, which is not supported yet.";
-            return false;
-        }
-        MPReader r{buf.data(), buf.size()};
-        MP root = r.parse();
-        if (!r.ok || root.t != 'm') return false;
-        double fps = BASE_TPS;
-        if (auto fr = root.get("framerate")) {
-            if (fr->t == 'f' || fr->t == 'i') fps = fr->num();
-        }
-        if (fps <= 0.0) fps = BASE_TPS;
-        double scale = static_cast<double>(BASE_TPS) / fps;
-        auto in = root.get("inputs");
-        if (!in || in->t != 'a') return false;
-        std::vector<Action> m;
-        for (auto& e : in->a) {
-            if (e.t != 'm') continue;
-            auto fr = e.get("frame");
-            if (!fr) continue;
-            auto bt = e.get("btn");
-            auto dn = e.get("down");
-            auto p2 = e.get("2p");
-            int frame = static_cast<int>(std::llround(fr->num() * scale));
-            int btn = bt ? static_cast<int>(bt->num()) : 1;
-            bool down = dn ? dn->truthy() : true;
-            bool two = p2 ? p2->truthy() : false;
-            m.push_back({frame, btn, down, !two});
-        }
-        if (m.empty()) return false;
-        std::sort(m.begin(), m.end(), [](auto& x, auto& y){ return x.frame < y.frame; });
-        outName = clean(path.stem().string());
-        if (outName.empty()) outName = "imported";
-        outMacro = std::move(m);
-        return true;
-    }
 
-    inline bool loadFromPath(fs::path const& p, std::vector<Action>& outMacro, std::string& outName) {
+    inline bool loadFromPath(fs::path const& p, std::vector<Action>& outMacro, std::string& outName, bool* outIsXdJson = nullptr) {
+        if (outIsXdJson) *outIsXdJson = false;
         auto fn = p.filename().string();
         std::string lower = fn;
         std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c){ return (char)std::tolower(c); });
         if (lower.size() > 9 && lower.substr(lower.size() - 9) == ".gdr.json") {
+            if (outIsXdJson) *outIsXdJson = true;
             return parseXdJson(p, outMacro, outName);
         }
         if (p.extension() == ".macro") {
@@ -432,7 +518,7 @@ namespace Bot {
         return false;
     }
 
-    inline std::vector<MacroEntry> listEntries() {
+    inline std::vector<MacroEntry> listEntries(bool coordsOnly = false) {
         std::vector<MacroEntry> r;
         std::error_code ec;
         for (auto& e : fs::directory_iterator(dir(), ec)) {
@@ -443,13 +529,28 @@ namespace Bot {
             std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c){ return (char)std::tolower(c); });
             if (p.extension() == ".macro") {
                 r.push_back({p.stem().string(), p});
-            } else if (lower.size() > 9 && lower.substr(lower.size() - 9) == ".gdr.json") {
+            } else if (!coordsOnly && lower.size() > 9 && lower.substr(lower.size() - 9) == ".gdr.json") {
                 std::string stem = fn.substr(0, fn.size() - 9);
                 r.push_back({stem + " [Inputs]", p});
             }
         }
         std::sort(r.begin(), r.end(), [](auto& a, auto& b){ return a.displayName < b.displayName; });
         return r;
+    }
+
+    inline bool copyMacroAsInputs(fs::path const& srcMacroPath) {
+        std::vector<Action> list;
+        std::string baseName;
+        if (!loadFromPath(srcMacroPath, list, baseName, nullptr) || list.empty()) return false;
+        std::string cleanBase = clean(baseName);
+        if (cleanBase.empty()) cleanBase = "macro";
+        fs::path dest = dir() / (cleanBase + "_inputs.gdr.json");
+        int n = 1;
+        std::error_code ec;
+        while (fs::exists(dest, ec)) {
+            dest = dir() / (cleanBase + "_inputs_" + std::to_string(n++) + ".gdr.json");
+        }
+        return writeXdInputsFile(dest, cleanBase + "_inputs", list);
     }
 
     inline void syncHold(PlayLayer* pl, bool wantDown) {
@@ -476,7 +577,7 @@ namespace Bot {
         auto cp = pl->createCheckpoint();
         if (!cp) return 0;
         cp->retain();
-        double extra = pl->m_extraDelta;
+        double extra = extraDelta;
         simulating = true; simDied = false; simDone = false;
         pts.clear();
         size_t i = 0;
@@ -497,7 +598,7 @@ namespace Bot {
         }
         pl->loadFromCheckpoint(cp);
         cp->release();
-        pl->m_extraDelta = extra;
+        extraDelta = extra;
         pl->m_gameState.m_currentProgress = start;
         syncHold(pl, startDown);
         simulating = false;
@@ -512,6 +613,7 @@ namespace Bot {
         if (!pl) return;
         macro.clear();
         macroName = levelName().empty() ? "AutoGenerated" : levelName() + "_Auto";
+        inputOnlyMacro = false;
         idx = 0;
         lastFrame = -1;
         fixStarted = false;
@@ -607,6 +709,17 @@ namespace Bot {
     }
 }
 
+class $modify(BotFMODAudio, FMODAudioEngine) {
+    void update(float dt) {
+        FMODAudioEngine::update(dt);
+        float pitch = 1.f;
+        if (PlayLayer::get() && !Bot::generating && Bot::speedActive()) {
+            pitch = static_cast<float>(Bot::speedValue());
+        }
+        Bot::applyMusicPitch(pitch);
+    }
+};
+
 class $modify(BotScheduler, CCScheduler) {
     void update(float dt) {
         if (PlayLayer::get()) {
@@ -618,7 +731,127 @@ class $modify(BotScheduler, CCScheduler) {
     }
 };
 
+class $modify(BotGameObject, GameObject) {
+    void addGlow(gd::string p0) {
+        GameObject::addGlow(std::move(p0));
+        if (!Bot::layoutMode || !PlayLayer::get()) return;
+        if ((m_objectType == GameObjectType::Decoration &&
+             m_objectID != 44 && m_objectID != 38 && m_objectID != 749 && m_objectID != 747) ||
+            m_isNoTouch || Bot::s_decoIDs.contains(m_objectID)) {
+            m_isHide = true;
+        } else {
+            m_isHide = false;
+        }
+    }
+};
+
 class $modify(BotGJBGL, GJBaseGameLayer) {
+    void simulateImportedClick(Action const& a) {
+        auto performButton = a.down ? &PlayerObject::pushButton : &PlayerObject::releaseButton;
+        bool player2 = !a.p1;
+        bool swapControls = GameManager::get()->getGameVariable(GameVar::Flip2PlayerControls);
+        player2 = swapControls ? !player2 : player2;
+        auto btn = static_cast<PlayerButton>(a.button);
+
+        auto triggerEvent = [this, btn, down = a.down](bool secondPlayer) {
+            GJGameEvent event = GJGameEvent::None;
+            switch (btn) {
+                case PlayerButton::Jump:  event = down ? GJGameEvent::JumpPush  : GJGameEvent::JumpRelease;  break;
+                case PlayerButton::Left:  event = down ? GJGameEvent::LeftPush  : GJGameEvent::LeftRelease;  break;
+                case PlayerButton::Right: event = down ? GJGameEvent::RightPush : GJGameEvent::RightRelease; break;
+                default: return;
+            }
+            this->gameEventTriggered(event, 0, secondPlayer ? 2 : 1);
+        };
+
+        if (m_levelSettings && m_levelSettings->m_twoPlayerMode) {
+            PlayerObject* player = player2 ? m_player2 : m_player1;
+            if (player && (player->*performButton)(btn)) triggerEvent(player2);
+        } else {
+            if (m_player1 && (m_player1->*performButton)(btn)) triggerEvent(false);
+            if (m_gameState.m_isDualMode && m_player2 && (m_player2->*performButton)(btn)) triggerEvent(true);
+        }
+
+        if (m_effectManager) m_effectManager->playerButton(a.down, !player2);
+        if (a.down) {
+            m_clicks++;
+            if (btn == PlayerButton::Jump) m_jumping = true;
+        }
+    }
+
+    void stepNoclipStats() {
+        if (!PlayLayer::get()) {
+            Bot::resetNoclipStats();
+            return;
+        }
+        if (m_hasCompletedLevel || m_levelEndAnimationStarted) return;
+
+        if (Bot::noclipDeadLastFrame) {
+            Bot::noclipDeadFrames++;
+            if (!Bot::noclipDeadLastFrame) {
+                Bot::noclipDeaths++;
+            }
+        }
+        Bot::noclipDeadLastFrame = false;
+
+        auto frame = m_gameState.m_currentProgress;
+        if (frame > 0) {
+            double acc = static_cast<double>(frame - static_cast<double>(Bot::noclipDeadFrames)) * 100.0 / static_cast<double>(frame);
+            Bot::noclipAccuracy = std::clamp(acc, 0.0, 100.0);
+        }
+    }
+
+    void addToSection(GameObject* object) {
+        if (!object) {
+            GJBaseGameLayer::addToSection(object);
+            return;
+        }
+        double x = object->m_positionX;
+        double y = object->m_positionY;
+        auto sanitize = [](double& value) {
+            if (std::isnan(value)) {
+                value = 0.0;
+            } else if (std::isinf(value)) {
+                value = value > 0.0 ? std::numeric_limits<double>::max() : std::numeric_limits<double>::lowest();
+            }
+        };
+        sanitize(object->m_positionX);
+        sanitize(object->m_positionY);
+        GJBaseGameLayer::addToSection(object);
+        object->m_positionX = x;
+        object->m_positionY = y;
+    }
+
+    void updateColor(
+        cocos2d::ccColor3B& color,
+        float fadeTime,
+        int colorID,
+        bool blending,
+        float opacity,
+        cocos2d::ccHSVValue& copyHSV,
+        int colorIDToCopy,
+        bool copyOpacity,
+        EffectGameObject* callerObject,
+        int unk1,
+        int unk2
+    ) {
+        if (Bot::layoutMode && PlayLayer::get() && !m_isEditor) {
+            switch (colorID) {
+                case 1000: color = {40, 125, 255}; break;
+                case 1001:
+                case 1009: color = {0, 102, 255}; break;
+                case 1002: color = {255, 255, 255}; break;
+                case 1013:
+                case 1014: color = {40, 125, 255}; break;
+                default: break;
+            }
+        }
+        GJBaseGameLayer::updateColor(
+            color, fadeTime, colorID, blending, opacity,
+            copyHSV, colorIDToCopy, copyOpacity, callerObject, unk1, unk2
+        );
+    }
+
     void handleButton(bool down, int button, bool p1) {
         if (Bot::simulating) { GJBaseGameLayer::handleButton(down, button, p1); return; }
         if (PlayLayer::get()) {
@@ -645,9 +878,15 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
             return;
         }
         if (PlayLayer::get() && Bot::tpsOn && Bot::tpsValue > 0) {
-            float step = 1.f / static_cast<float>(Bot::tpsValue);
-            int subTicks = std::clamp(static_cast<int>(std::round(dt / step)), 1, 16);
-            float subDt = dt / static_cast<float>(subTicks);
+            Bot::extraDelta += dt;
+            double warp = std::min(static_cast<double>(m_gameState.m_timeWarp), 1.0);
+            double effTps = static_cast<double>(Bot::tpsValue) / std::max(0.01, warp);
+            double spt = 1.0 / effTps;
+            double steps = std::round(Bot::extraDelta / spt);
+            double totalDelta = steps * spt;
+            Bot::extraDelta -= totalDelta;
+            int subTicks = std::clamp(static_cast<int>(steps), 1, 16);
+            float subDt = static_cast<float>(totalDelta / static_cast<double>(subTicks));
             for (int i = 0; i < subTicks; i++) {
                 GJBaseGameLayer::update(subDt);
             }
@@ -659,7 +898,9 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         if (Bot::simulating) { GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick); return; }
         if (PlayLayer::get()) {
-            int f = static_cast<int>(m_gameState.m_currentProgress);
+            int rawF = static_cast<int>(m_gameState.m_currentProgress);
+            int f = Bot::inputOnlyMacro ? (rawF / 2) : rawF;
+
             if (Bot::recording) {
                 if (f < Bot::lastFrame)
                     std::erase_if(Bot::macro, [f](Action const& a){ return a.frame >= f; });
@@ -679,25 +920,30 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
                 bool fixes = Bot::setBDef("input-fixes", true);
                 while (Bot::idx < Bot::macro.size() && Bot::macro[Bot::idx].frame <= f) {
                     auto& a = Bot::macro[Bot::idx++];
-                    if (a.down) {
-                        Bot::fixStarted = true;
-                    }
-                    if (fixes && a.fix && Bot::fixStarted) {
-                        auto pl = a.p1 ? m_player1 : m_player2;
-                        if (pl) {
-                            pl->setPosition({a.x, a.y});
-                            pl->setRotation(a.rot);
-                            pl->m_yVelocity = a.yv;
+                    if (Bot::inputOnlyMacro) {
+                        Bot::injecting = true;
+                        this->simulateImportedClick(a);
+                        Bot::injecting = false;
+                    } else {
+                        if (a.down) Bot::fixStarted = true;
+                        if (fixes && a.fix && Bot::fixStarted) {
+                            auto pl = a.p1 ? m_player1 : m_player2;
+                            if (pl) {
+                                pl->setPosition({a.x, a.y});
+                                pl->setRotation(a.rot);
+                                pl->m_yVelocity = a.yv;
+                            }
                         }
+                        Bot::injecting = true;
+                        this->handleButton(a.down, a.button, a.p1);
+                        Bot::injecting = false;
                     }
-                    Bot::injecting = true;
-                    this->handleButton(a.down, a.button, a.p1);
-                    Bot::injecting = false;
                     if (a.down) Bot::clickSound();
                 }
             }
         }
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
+        if (PlayLayer::get()) this->stepNoclipStats();
     }
 };
 
@@ -782,9 +1028,7 @@ protected:
     }
 
     void onTick(float) {
-        if (auto pl = PlayLayer::get(); pl && Bot::generating) {
-            Bot::stepGeneration(pl, 2);
-        }
+        if (auto pl = PlayLayer::get(); pl && Bot::generating) Bot::stepGeneration(pl, 2);
         drawBar(Bot::genProgress);
         if (!Bot::generating && !m_notifiedDone) {
             m_notifiedDone = true;
@@ -798,13 +1042,11 @@ protected:
             this->onClose(nullptr);
         }
     }
-
     void onCancel(CCObject*) {
         Bot::cancelGeneration();
         Notification::create("Auto Macro cancelled.", NotificationIcon::Info)->show();
         this->onClose(nullptr);
     }
-
 public:
     static AutoGenPopup* create() {
         auto r = new AutoGenPopup();
@@ -815,6 +1057,23 @@ public:
 
 class $modify(BotPlayLayer, PlayLayer) {
     struct Fields { bool quitting = false; };
+
+    void addObject(GameObject* obj) {
+        if (Bot::layoutMode && obj) {
+            if (Bot::s_objectFilter.contains(obj->m_objectID)) {
+                obj->m_isHide = true;
+                return;
+            }
+            obj->m_hasNoGlow = true;
+            obj->m_activeMainColorID = -1;
+            obj->m_activeDetailColorID = -1;
+            obj->m_detailUsesHSV = false;
+            obj->m_baseUsesHSV = false;
+            obj->m_isHide = false;
+            obj->setOpacity(255);
+        }
+        PlayLayer::addObject(obj);
+    }
 
     void ensureClock() {
         if (!m_uiLayer) return;
@@ -902,7 +1161,21 @@ class $modify(BotPlayLayer, PlayLayer) {
     void destroyPlayer(PlayerObject* player, GameObject* object) {
         if (Bot::simulating) { Bot::simDied = true; return; }
         if (Bot::generating) { Bot::simDied = true; return; }
-        if (Bot::noclip && object != m_anticheatSpike) return;
+        if (object == m_anticheatSpike) {
+            PlayLayer::destroyPlayer(player, object);
+            return;
+        }
+        if (Bot::noclip) {
+            bool isP1 = player == m_player1;
+            bool isP2 = player == m_player2;
+            if (isP1 || isP2) {
+                if (!Bot::noclipDeadLastFrame) {
+                    Bot::noclipDeaths++;
+                }
+                Bot::noclipDeadLastFrame = true;
+                return;
+            }
+        }
         PlayLayer::destroyPlayer(player, object);
     }
     void levelComplete() {
@@ -924,6 +1197,8 @@ class $modify(BotPlayLayer, PlayLayer) {
         if (Bot::forcedTest) { m_isTestMode = false; Bot::forcedTest = false; }
         Bot::completedWithBot = false;
         Bot::fixStarted = false;
+        Bot::extraDelta = 0.0;
+        Bot::resetNoclipStats();
         PlayLayer::resetLevel();
     }
     void onQuit() {
@@ -941,6 +1216,8 @@ class $modify(BotPlayLayer, PlayLayer) {
         Bot::cancelGeneration();
         Bot::lastFrame = -1;
         Bot::fixStarted = false;
+        Bot::extraDelta = 0.0;
+        Bot::resetNoclipStats();
         Bot::speedOn = false;
         Bot::resetTimeScale();
         PlayLayer::onQuit();
@@ -1034,7 +1311,6 @@ static CCNode* makeTrashIcon() {
     d->drawDot(c, R - 1.6f, redDark);
     d->drawDot({R, R + 1.2f}, R - 3.2f, red);
     d->drawDot({R, R + 5.f}, R - 8.5f, gloss);
-
     CCPoint lid[4] = {{7.5f, 19.f}, {22.5f, 19.f}, {22.5f, 21.4f}, {7.5f, 21.4f}};
     d->drawPolygon(lid, 4, white, .7f, edge);
     CCPoint handle[4] = {{12.f, 21.4f}, {18.f, 21.4f}, {18.f, 23.4f}, {12.f, 23.4f}};
@@ -1073,8 +1349,9 @@ static CCNode* makeGearIcon() {
 
 enum class ParseStatus { Ok, UnsupportedFormat, Invalid };
 
-static ParseStatus parseAnyMacro(fs::path const& path, std::vector<Action>& outMacro, std::string& outName) {
+static ParseStatus parseAnyMacro(fs::path const& path, std::vector<Action>& outMacro, std::string& outName, bool& outIsInputOnly) {
     Bot::importError.clear();
+    outIsInputOnly = false;
     auto ext = path.extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return (char)std::tolower(c); });
     if (ext == ".macro") {
@@ -1088,32 +1365,33 @@ static ParseStatus parseAnyMacro(fs::path const& path, std::vector<Action>& outM
         outName = Bot::clean(path.stem().string());
         if (outName.empty()) outName = "imported";
         outMacro = std::move(m);
+        outIsInputOnly = !Bot::hasCoords(outMacro);
         return ParseStatus::Ok;
-    }
-    if (ext == ".gdr") {
-        return Bot::parseGdrBinary(path, outMacro, outName) ? ParseStatus::Ok : ParseStatus::Invalid;
     }
     if (ext == ".gdr2") {
         Bot::importError = "This is the newer GDR2 format, which is not supported yet.";
         return ParseStatus::UnsupportedFormat;
     }
     if (ext == ".json") {
-        return Bot::parseXdJson(path, outMacro, outName) ? ParseStatus::Ok : ParseStatus::Invalid;
+        if (!Bot::parseXdJson(path, outMacro, outName)) return ParseStatus::Invalid;
+        outIsInputOnly = true;
+        return ParseStatus::Ok;
     }
     return ParseStatus::Invalid;
 }
 
-static void applyOrWarnNoCoords(std::vector<Action> m, std::string const& name, bool saveCopy = false) {
-    if (!Bot::hasCoords(m)) {
+static void applyOrWarnNoCoords(std::vector<Action> m, std::string const& name, bool saveCopy = false, bool forceInputOnly = false) {
+    bool isInputOnly = forceInputOnly || !Bot::hasCoords(m);
+    if (isInputOnly) {
         auto sharedMacro = std::make_shared<std::vector<Action>>(std::move(m));
         geode::createQuickPopup(
             "Macro Bot",
             "It looks like the file you imported only contains inputs and does not have coordinates that our macro uses. This could mean lower accuracy, which may cause deaths in some parts. Do you want to continue?",
             "Cancel",
             "Continue",
-            [sharedMacro, name, saveCopy](auto*, bool btn2) {
+            [sharedMacro, name, saveCopy, forceInputOnly](auto*, bool btn2) {
                 if (!btn2) return;
-                Bot::applyLoadedMacro(std::move(*sharedMacro), name);
+                Bot::applyLoadedMacro(std::move(*sharedMacro), name, forceInputOnly);
                 if (saveCopy) Bot::saveWithCoords(name);
                 FLAlertLayer::create("Macro Bot",
                     ("Macro \"" + name + "\" loaded. Now enable Play.").c_str(), "OK")->show();
@@ -1121,7 +1399,7 @@ static void applyOrWarnNoCoords(std::vector<Action> m, std::string const& name, 
         );
         return;
     }
-    Bot::applyLoadedMacro(std::move(m), name);
+    Bot::applyLoadedMacro(std::move(m), name, false);
     if (saveCopy) Bot::saveWithCoords(name);
     FLAlertLayer::create("Macro Bot",
         ("Macro \"" + name + "\" loaded. Now enable Play.").c_str(), "OK")->show();
@@ -1132,15 +1410,14 @@ static void pickMacroFile() {
 #ifndef GEODE_IS_ANDROID
     opts.filters.push_back(geode::utils::file::FilePickOptions::Filter {
         .description = "Macro files",
-        .files = { "*.macro", "*.gdr", "*.json" },
+        .files = { "*.macro", "*.json" },
     });
 #endif
     geode::async::spawn(
         geode::utils::file::pick(geode::utils::file::PickMode::OpenFile, std::move(opts)),
         [](geode::utils::file::PickResult result) {
             if (!result.isOk()) {
-                FLAlertLayer::create("Macro Bot",
-                    "Could not read the selected file from the picker.", "OK")->show();
+                FLAlertLayer::create("Macro Bot", "Could not read the selected file from the picker.", "OK")->show();
                 return;
             }
             auto picked = std::move(result).unwrap();
@@ -1148,9 +1425,10 @@ static void pickMacroFile() {
             fs::path path = fs::path(picked->string());
             std::vector<Action> parsed;
             std::string name;
-            ParseStatus st = parseAnyMacro(path, parsed, name);
+            bool isInputOnly = false;
+            ParseStatus st = parseAnyMacro(path, parsed, name, isInputOnly);
             if (st == ParseStatus::Ok) {
-                applyOrWarnNoCoords(std::move(parsed), name, true);
+                applyOrWarnNoCoords(std::move(parsed), name, true, isInputOnly);
             } else if (st == ParseStatus::UnsupportedFormat) {
                 FLAlertLayer::create("Macro Bot", Bot::importError.c_str(), "OK")->show();
             } else if (!Bot::importError.empty()) {
@@ -1283,67 +1561,60 @@ protected:
     void onNext(CCObject*) { m_page++; rebuild(); }
 };
 
+class CopyInputsSelectPopup : public ListPopup {
+protected:
+    bool init() {
+        for (auto& e : Bot::listEntries(true)) m_items.push_back({e.displayName, e.fullPath.string()});
+        return initList(
+            "Copy as Inputs",
+            "Select a macro to copy as xdBot inputs in GatoBot",
+            "No coordinate macros found",
+            "GJ_button_02.png"
+        );
+    }
+    void onItem(std::string const& pathStr) override {
+        if (Bot::copyMacroAsInputs(fs::path(pathStr))) {
+            Notification::create("Copied as inputs macro in GatoBot folder", NotificationIcon::Success)->show();
+            this->onClose(nullptr);
+        } else {
+            FLAlertLayer::create("Macro Bot", "Could not copy that macro.", "OK")->show();
+        }
+    }
+public:
+    static CopyInputsSelectPopup* create() {
+        auto r = new CopyInputsSelectPopup();
+        if (r->init()) { r->autorelease(); return r; }
+        delete r; return nullptr;
+    }
+};
+
 class SavePopup : public BotBase {
     TextInput* m_input = nullptr;
 protected:
     bool init() {
-        if (!initBase(330.f, 178.f, "Save macro")) return false;
+        if (!initBase(320.f, 170.f, "Save macro")) return false;
         auto sz = m_mainLayer->getContentSize();
-        m_input = TextInput::create(250.f, "Macro name");
-        m_input->setPosition({sz.width / 2, sz.height / 2 + 20.f});
+        m_input = TextInput::create(240.f, "Macro name");
+        m_input->setPosition({sz.width / 2, sz.height / 2 + 14});
         m_input->setString(Bot::levelName());
         m_mainLayer->addChild(m_input);
-
-        auto coordsBtn = CCMenuItemSpriteExtra::create(
-            mkSpr("Coords", 96, "GJ_button_01.png", 26.f, .52f),
-            this, menu_selector(SavePopup::onSaveCoords));
-        auto inputsBtn = CCMenuItemSpriteExtra::create(
-            mkSpr("Inputs", 96, "GJ_button_02.png", 26.f, .52f),
-            this, menu_selector(SavePopup::onSaveInputs));
-        auto cancel = CCMenuItemSpriteExtra::create(
-            mkSpr("Cancel", 86, "GJ_button_06.png", 22.f, .46f),
-            this, menu_selector(SavePopup::onCancel));
-
-        coordsBtn->setPosition({sz.width / 2 - 56.f, 54.f});
-        inputsBtn->setPosition({sz.width / 2 + 56.f, 54.f});
-        cancel->setPosition({sz.width / 2, 22.f});
-        m_buttonMenu->addChild(coordsBtn);
-        m_buttonMenu->addChild(inputsBtn);
+        auto cancel = CCMenuItemSpriteExtra::create(mkSpr("Cancel", 92, "GJ_button_06.png"), this, menu_selector(SavePopup::onCancel));
+        auto ok = CCMenuItemSpriteExtra::create(mkSpr("Save", 92, "GJ_button_01.png"), this, menu_selector(SavePopup::onSave));
+        cancel->setPosition({sz.width / 2 - 62, 34});
+        ok->setPosition({sz.width / 2 + 62, 34});
         m_buttonMenu->addChild(cancel);
-        return true;
-    }
-    bool validateBeforeSave(std::string& outName) {
-        if (Bot::macro.empty()) {
-            FLAlertLayer::create("Macro Bot", "Nothing recorded yet.", "OK")->show();
-            return false;
-        }
-        outName = std::string(m_input->getString());
-        if (Bot::clean(outName).empty()) {
-            FLAlertLayer::create("Macro Bot", "Invalid name.", "OK")->show();
-            return false;
-        }
+        m_buttonMenu->addChild(ok);
         return true;
     }
     void onCancel(CCObject*) { this->onClose(nullptr); }
-    void onSaveCoords(CCObject*) {
-        std::string name;
-        if (!validateBeforeSave(name)) return;
+    void onSave(CCObject*) {
+        if (Bot::macro.empty()) { FLAlertLayer::create("Macro Bot", "Nothing recorded yet.", "OK")->show(); return; }
+        std::string name = std::string(m_input->getString());
         if (Bot::saveWithCoords(name)) {
             if (!Bot::autoOn) Bot::recording = false;
-            Notification::create("Saved with coords, recording stopped", NotificationIcon::Success)->show();
+            Notification::create("Macro saved, recording stopped", NotificationIcon::Success)->show();
         } else {
-            FLAlertLayer::create("Macro Bot", "Save error.", "OK")->show();
-        }
-        this->onClose(nullptr);
-    }
-    void onSaveInputs(CCObject*) {
-        std::string name;
-        if (!validateBeforeSave(name)) return;
-        if (Bot::saveInputsXd(name)) {
-            if (!Bot::autoOn) Bot::recording = false;
-            Notification::create("Saved as xdBot inputs in macros folder", NotificationIcon::Success)->show();
-        } else {
-            FLAlertLayer::create("Macro Bot", "Save error.", "OK")->show();
+            FLAlertLayer::create("Macro Bot", "Invalid name or save error.", "OK")->show();
         }
         this->onClose(nullptr);
     }
@@ -1360,7 +1631,7 @@ class MacroListPopup : public ListPopup {
 protected:
     bool init(bool del) {
         m_delete = del;
-        for (auto& e : Bot::listEntries()) m_items.push_back({e.displayName, e.fullPath.string()});
+        for (auto& e : Bot::listEntries(false)) m_items.push_back({e.displayName, e.fullPath.string()});
         return initList(del ? "Delete macro" : "Load macro",
                         del ? "Tap a macro to delete it" : "Tap a macro to load it",
                         "No saved macros",
@@ -1372,8 +1643,9 @@ protected:
         if (!m_delete) {
             std::vector<Action> loaded;
             std::string name;
-            if (Bot::loadFromPath(p, loaded, name)) {
-                applyOrWarnNoCoords(std::move(loaded), name, false);
+            bool isXdJson = false;
+            if (Bot::loadFromPath(p, loaded, name, &isXdJson)) {
+                applyOrWarnNoCoords(std::move(loaded), name, false, isXdJson);
             } else {
                 FLAlertLayer::create("Macro Bot", "Could not load the macro.", "OK")->show();
             }
@@ -1401,7 +1673,8 @@ class BotPopup : public BotBase {
 protected:
     struct RowItem { CCNode* node; SEL_MenuHandler cb; };
 
-    std::vector<CCNode*> m_pg[2];
+    static constexpr int PAGE_COUNT = 3;
+    std::vector<CCNode*> m_pg[PAGE_COUNT];
     int m_curPage = 0;
     CCLabelBMFont* m_speedLbl = nullptr;
     CCLabelBMFont* m_tpsLbl = nullptr;
@@ -1409,7 +1682,7 @@ protected:
 
     template <typename T>
     T* reg(int pg, T* n) {
-        if (pg >= 0) m_pg[pg].push_back(n);
+        if (pg >= 0 && pg < PAGE_COUNT) m_pg[pg].push_back(n);
         return n;
     }
     CCMenuItemToggler* addTog(SEL_MenuHandler h, bool on, CCPoint p, float sc = .6f, int pg = -1) {
@@ -1469,13 +1742,13 @@ protected:
     }
     void drawDots() {
         m_dots->clear();
-        for (int i = 0; i < 2; i++) {
-            m_dots->drawDot({(i - 0.5f) * 14.f, 0.f}, 2.6f,
+        for (int i = 0; i < PAGE_COUNT; i++) {
+            m_dots->drawDot({(i - 1.f) * 14.f, 0.f}, 2.6f,
                 i == m_curPage ? ccc4f(1.f, .86f, .25f, 1.f) : ccc4f(.55f, .58f, .65f, .85f));
         }
     }
     void showPage() {
-        for (int i = 0; i < 2; i++)
+        for (int i = 0; i < PAGE_COUNT; i++)
             for (auto n : m_pg[i]) n->setVisible(i == m_curPage);
         drawDots();
     }
@@ -1514,15 +1787,20 @@ protected:
         addRow({
             {mkSpr(Bot::autoOn ? "Stop Auto" : "Auto Macro", 84, "GJ_button_02.png", 20.f, .42f), menu_selector(BotPopup::onAuto)},
             {mkSpr("Import File", 84, "GJ_button_01.png", 20.f, .42f), menu_selector(BotPopup::onImport)},
-        }, LCX, 88.f, 8.f, LCW - 16.f);
+        }, LCX, 101.f, 8.f, LCW - 16.f);
+
+        addRow({
+            {mkSpr("Inputs", 110, "GJ_button_02.png", 20.f, .42f), menu_selector(BotPopup::onCopyInputs)},
+        }, LCX, 66.f, 0.f, LCW - 16.f);
 
         addPanel(214.f, 204.f, {RCX, 146.f}, -1, 95);
         m_dots = CCDrawNode::create();
         m_dots->setPosition({RCX, 213.f});
         m_mainLayer->addChild(m_dots);
-        addBtn(arrowSpr(false, .46f), menu_selector(BotPopup::onPageFlip), {250.f, 228.f});
+        addBtn(arrowSpr(false, .46f), menu_selector(BotPopup::onPagePrev), {250.f, 228.f});
         addBtn(arrowSpr(true,  .46f), menu_selector(BotPopup::onPageFlip), {420.f, 228.f});
 
+        // Pagina 0: HACKS
         addLabel("HACKS", "goldFont.fnt", {RCX, 228.f}, .56f, false, 0);
 
         addPanel(190.f, 25.f, {RCX, 192.f}, 0, 65);
@@ -1533,25 +1811,19 @@ protected:
         addTog(menu_selector(BotPopup::onSpeedTog), Bot::speedOn, {414.f, 192.f}, .50f, 0);
 
         addPanel(190.f, 25.f, {RCX, 163.f}, 0, 65);
-        addLabel("TPS", "bigFont.fnt", {248.f, 163.f}, .29f, true, 0);
-        m_tpsLbl = addLabel(std::to_string(Bot::tpsValue).c_str(), "bigFont.fnt", {366.f, 163.f}, .29f, false, 0);
-        addBtn(arrowSpr(false, .30f), menu_selector(BotPopup::onTpsMinus), {342.f, 163.f}, 0);
-        addBtn(arrowSpr(true,  .30f), menu_selector(BotPopup::onTpsPlus),  {390.f, 163.f}, 0);
-        addTog(menu_selector(BotPopup::onTpsTog), Bot::tpsOn, {414.f, 163.f}, .50f, 0);
+        addLabel("Noclip", "bigFont.fnt", {248.f, 163.f}, .29f, true, 0);
+        addTog(menu_selector(BotPopup::onNoclip), Bot::noclip, {414.f, 163.f}, .50f, 0);
 
         addPanel(190.f, 25.f, {RCX, 134.f}, 0, 65);
-        addLabel("Noclip", "bigFont.fnt", {248.f, 134.f}, .29f, true, 0);
-        addTog(menu_selector(BotPopup::onNoclip), Bot::noclip, {414.f, 134.f}, .50f, 0);
-
-        addPanel(190.f, 25.f, {RCX, 105.f}, 0, 65);
-        addLabel("Input Fixes", "bigFont.fnt", {248.f, 105.f}, .29f, true, 0);
-        auto fixT = addTog(menu_selector(BotPopup::onSetting), Bot::setBDef("input-fixes", true), {414.f, 105.f}, .50f, 0);
+        addLabel("Input Fixes", "bigFont.fnt", {248.f, 134.f}, .29f, true, 0);
+        auto fixT = addTog(menu_selector(BotPopup::onSetting), Bot::setBDef("input-fixes", true), {414.f, 134.f}, .50f, 0);
         fixT->setUserObject("key", CCString::create("input-fixes"));
 
-        auto tip = addLabel("Clock button (top right) toggles speed in a level", "bigFont.fnt", {RCX, 76.f}, .24f, false, 0);
+        auto tip = addLabel("Clock button (top right) toggles speed in a level", "bigFont.fnt", {RCX, 92.f}, .24f, false, 0);
         fitLabel(tip, 188.f, .24f);
         tip->setOpacity(175);
 
+        // Pagina 1: SETTINGS
         addLabel("SETTINGS", "goldFont.fnt", {RCX, 228.f}, .56f, false, 1);
         struct Row { char const* text; char const* key; bool def; };
         Row rows[] = {
@@ -1561,18 +1833,32 @@ protected:
             {"Watermark", "watermark", false},
             {"Click Sounds", "click-sounds", false},
         };
-        float y = 194.f;
+        float y = 198.f;
         for (auto& r : rows) {
             addPanel(190.f, 22.f, {RCX, y}, 1, 65);
-            auto lbl = addLabel(r.text, "bigFont.fnt", {248.f, y}, .28f, true, 1);
-            fitLabel(lbl, 140.f, .28f);
+            auto lbl = addLabel(r.text, "bigFont.fnt", {248.f, y}, .27f, true, 1);
+            fitLabel(lbl, 140.f, .27f);
             auto t = addTog(menu_selector(BotPopup::onSetting), Bot::setBDef(r.key, r.def), {414.f, y}, .48f, 1);
             t->setUserObject("key", CCString::create(r.key));
             y -= 24.f;
         }
         addRow({
-            {mkSpr("More Settings", 104, "GJ_button_04.png", 20.f, .44f), menu_selector(BotPopup::onMoreSettings)},
-        }, RCX, 68.f, 0.f, 190.f, 1);
+            {mkSpr("More Settings", 104, "GJ_button_04.png", 18.f, .42f), menu_selector(BotPopup::onMoreSettings)},
+        }, RCX, 65.f, 0.f, 190.f, 1);
+
+        // Pagina 2: EXTRAS (Layout Mode + TPS Bypass)
+        addLabel("EXTRAS", "goldFont.fnt", {RCX, 228.f}, .56f, false, 2);
+
+        addPanel(190.f, 25.f, {RCX, 192.f}, 2, 65);
+        addLabel("Layout Mode", "bigFont.fnt", {248.f, 192.f}, .29f, true, 2);
+        addTog(menu_selector(BotPopup::onLayoutMode), Bot::layoutMode, {414.f, 192.f}, .50f, 2);
+
+        addPanel(190.f, 25.f, {RCX, 163.f}, 2, 65);
+        addLabel("TPS Bypass", "bigFont.fnt", {248.f, 163.f}, .29f, true, 2);
+        m_tpsLbl = addLabel(std::to_string(Bot::tpsValue).c_str(), "bigFont.fnt", {366.f, 163.f}, .29f, false, 2);
+        addBtn(arrowSpr(false, .30f), menu_selector(BotPopup::onTpsMinus), {342.f, 163.f}, 2);
+        addBtn(arrowSpr(true,  .30f), menu_selector(BotPopup::onTpsPlus),  {390.f, 163.f}, 2);
+        addTog(menu_selector(BotPopup::onTpsTog), Bot::tpsOn, {414.f, 163.f}, .50f, 2);
 
         std::string mode = Bot::generating ? "Generating" : Bot::autoOn ? "Auto Macro" : Bot::recording ? "Recording" : Bot::playing ? "Playing" : "Idle";
         std::string nm = !Bot::macroName.empty() ? Bot::macroName : (Bot::macro.empty() ? "none" : "unsaved");
@@ -1595,15 +1881,23 @@ protected:
 
     void onInfo(CCObject*) {
         FLAlertLayer::create("Macro Bot",
-            "<cg>Record</c>: records your inputs (practice mode).\n"
+            "<cg>Record</c>: records your inputs with coords.\n"
             "<cg>Play</c>: replays the loaded macro.\n"
-            "<cg>Save</c>: save with Coords or xdBot Inputs.\n"
-            "<cg>Auto Macro</c>: simulates routes with a progress bar and loads the macro.\n"
-            "<cg>Import File</c>: .macro, .gdr (xdBot) and .gdr.json.",
+            "<cg>Save</c>: saves macro with coordinates.\n"
+            "<cg>Inputs</c>: copies a macro as xdBot inputs in GatoBot.\n"
+            "<cg>Auto Macro</c>: simulates routes and loads the macro.",
             "OK")->show();
     }
-    void onPageFlip(CCObject*) { m_curPage = 1 - m_curPage; showPage(); }
+    void onPageFlip(CCObject*) { m_curPage = (m_curPage + 1) % PAGE_COUNT; showPage(); }
+    void onPagePrev(CCObject*) { m_curPage = (m_curPage + PAGE_COUNT - 1) % PAGE_COUNT; showPage(); }
     void onNoclip(CCObject* s) { Bot::noclip = !static_cast<CCMenuItemToggler*>(s)->isToggled(); }
+    void onLayoutMode(CCObject* s) {
+        Bot::layoutMode = !static_cast<CCMenuItemToggler*>(s)->isToggled();
+        Notification::create(
+            Bot::layoutMode ? "Layout Mode ON (re-enter level for full effect)" : "Layout Mode OFF",
+            NotificationIcon::Info, 1.f
+        )->show();
+    }
     void onSpeedTog(CCObject* s) {
         Bot::speedOn = !static_cast<CCMenuItemToggler*>(s)->isToggled();
         Bot::applyTimeScale();
@@ -1636,7 +1930,8 @@ protected:
         if (!pl) return;
         Bot::autoOn = false;
         Bot::cancelGeneration();
-        Bot::macro.clear(); Bot::macroName.clear(); Bot::idx = 0; Bot::lastFrame = -1; Bot::fixStarted = false;
+        Bot::macro.clear(); Bot::macroName.clear(); Bot::inputOnlyMacro = false;
+        Bot::idx = 0; Bot::lastFrame = -1; Bot::fixStarted = false;
         Bot::playing = false;
         Bot::recording = true;
         if (!pl->m_isPracticeMode) pl->togglePracticeMode(true);
@@ -1683,6 +1978,7 @@ protected:
     void onLoad(CCObject*) { MacroListPopup::create(false)->show(); }
     void onDelete(CCObject*) { MacroListPopup::create(true)->show(); }
     void onImport(CCObject*) { pickMacroFile(); }
+    void onCopyInputs(CCObject*) { CopyInputsSelectPopup::create()->show(); }
     void onMoreSettings(CCObject*) { geode::openSettingsPopup(Mod::get()); }
     void onAuto(CCObject*) {
         auto pl = PlayLayer::get();
