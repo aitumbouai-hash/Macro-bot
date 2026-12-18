@@ -95,9 +95,11 @@ class GatoXdMenuLayer : public cocos2d::CCLayer {
 public:
     static GatoXdMenuLayer* create();
     static GatoXdMenuLayer* open(bool instant = false);
-
-    bool init() override;
     void close(cocos2d::CCObject* sender = nullptr);
+
+protected:
+    bool init() override;
+    void onClose(cocos2d::CCObject* sender);
 
 private:
     cocos2d::CCLayerColor* m_backdrop = nullptr;
@@ -131,7 +133,6 @@ private:
     void loadSettingRow(const XdSettingEntry& entry, float yPos);
     void updateDots();
 
-    void onClose(cocos2d::CCObject* sender);
     void onPageTurn(cocos2d::CCObject* sender);
     void onToggleSetting(cocos2d::CCObject* sender);
     void onToggleRecord(cocos2d::CCObject* sender);
