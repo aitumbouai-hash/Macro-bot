@@ -732,7 +732,7 @@ class $modify(BotScheduler, CCScheduler) {
 };
 
 class $modify(BotGameObject, GameObject) {
-    void addGlow(gd::string p0) {
+    void addGlow(std::string p0) {
         GameObject::addGlow(std::move(p0));
         if (!Bot::layoutMode || !PlayLayer::get()) return;
         if ((m_objectType == GameObjectType::Decoration &&
@@ -780,17 +780,16 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
     }
 
     void stepNoclipStats() {
-        if (!PlayLayer::get()) {
+        auto* pl = PlayLayer::get();
+        if (!pl) {
             Bot::resetNoclipStats();
             return;
         }
-        if (m_hasCompletedLevel || m_levelEndAnimationStarted) return;
+        if (pl->m_hasCompletedLevel || pl->m_levelEndAnimationStarted) return;
 
-        if (Bot::noclipDeadLastFrame) {
+        bool wasDead = Bot::noclipDeadLastFrame;
+        if (wasDead) {
             Bot::noclipDeadFrames++;
-            if (!Bot::noclipDeadLastFrame) {
-                Bot::noclipDeaths++;
-            }
         }
         Bot::noclipDeadLastFrame = false;
 
@@ -978,7 +977,7 @@ class AutoGenPopup : public Popup {
     bool m_notifiedDone = false;
 
 protected:
-    bool init() {
+    bool init() override {
         if (!Popup::init(320.f, 140.f, "square02_001.png")) return false;
         m_bgSprite->setColor({24, 30, 48});
         this->setTitle("Auto Macro");
@@ -1753,7 +1752,7 @@ protected:
         drawDots();
     }
 
-    bool init() {
+    bool init() override {
         const float W = 456.f, H = 284.f;
         if (!initBase(W, H, "Macro Bot")) return false;
 
