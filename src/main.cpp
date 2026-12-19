@@ -55,9 +55,8 @@ inline void applySemiTransparent(CCNode* node, GLubyte opacity = 155) {
         rgba->setOpacity(opacity);
     }
     if (auto* children = node->getChildren()) {
-        CCObject* obj = nullptr;
-        CCARRAY_FOREACH(children, obj) {
-            if (auto* child = dynamic_cast<CCNode*>(obj)) {
+        for (auto* child : CCArrayExt<CCNode*>(children)) {
+            if (child) {
                 applySemiTransparent(child, opacity);
             }
         }
@@ -1469,7 +1468,6 @@ static CCNode* makeClockIcon() {
     return box;
 }
 
-// Clase base para popups con el fondo del gato y botones transparentes
 class CatBasePopup : public Popup {
 protected:
     CCSprite* m_catBg = nullptr;
