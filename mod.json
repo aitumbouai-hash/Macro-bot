@@ -7,6 +7,11 @@
   "developer": "gato_dasher",
   "description": "GatoBot: coordinate-synced macro bot for showcases. Windows & Android 64. UI credits: ploxli.",
   "tags": ["utility", "universal"],
+  "resources": {
+    "sprites": [
+      "resources/cat_menu_bg.png"
+    ]
+  },
   "settings": {
     "auto-restart-play": {
       "type": "bool",
