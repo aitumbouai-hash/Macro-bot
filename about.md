@@ -1,13 +1,13 @@
-# GatoBot
+# Soggy Bot
 
-**GatoBot** is a precision, coordinate-synced macro mod for **Geometry Dash**, built for showcases, testing, and clean replays.
+**Soggy Bot** is a precision, coordinate-synced macro mod for **Geometry Dash**, built for showcases, testing, and clean replays.
 
 ## Features
 - Exact coordinate & input sync playback
 - **Windows** and **Android 64-bit** support
-- Pause-menu workflow (`B` button) with save/load, GDR/JSON import, noclip, speedhack, and layout mode
+- Pause-menu workflow (`B` button) with save/load, GDR/JSON import, noclip, speedhack,layout mode and more!
 
 ## Credits
-- **Developer:** `gato@dasher`
+- **Developer:** `gato_dasher`
 - **UI & design credits:** **ploxli**
 - 
