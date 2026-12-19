@@ -48,6 +48,29 @@ struct MacroEntry {
 
 namespace {
 
+inline void applySemiTransparent(CCNode* node, GLubyte opacity = 155) {
+    if (!node) return;
+    if (auto* rgba = dynamic_cast<CCRGBAProtocol*>(node)) {
+        rgba->setCascadeOpacityEnabled(true);
+        rgba->setOpacity(opacity);
+    }
+    if (auto* children = node->getChildren()) {
+        CCObject* obj = nullptr;
+        CCARRAY_FOREACH(children, obj) {
+            if (auto* child = dynamic_cast<CCNode*>(obj)) {
+                applySemiTransparent(child, opacity);
+            }
+        }
+    }
+}
+
+inline void drawRectPoly(CCDrawNode* dn, float w, float h,
+                         const ccColor4F& fill, float borderW, const ccColor4F& border) {
+    if (!dn) return;
+    CCPoint pts[4] = { {0.f, 0.f}, {w, 0.f}, {w, h}, {0.f, h} };
+    dn->drawPolygon(pts, 4, fill, borderW, border);
+}
+
 class GDR2Reader {
 public:
     explicit GDR2Reader(std::span<std::uint8_t const> data) : m_data(data) {}
@@ -468,7 +491,7 @@ namespace Bot {
         while (std::getline(f, line)) {
             std::istringstream ls(line);
             int fr, b, d, p;
-            if (!(ls >> fr >> b >> d != 0 >> p)) continue;
+            if (!(ls >> fr >> b >> d >> p)) continue;
             Action a{fr, b, d != 0, p != 0};
             float x, y, rot, yv; int fx;
             if (ls >> x >> y >> rot >> yv >> fx) {
@@ -1454,10 +1477,8 @@ protected:
     bool initCat(float w, float h, char const* title) {
         if (!Popup::init(w, h, "square02_001.png")) return false;
 
-        // Ocultar marco opaco por defecto
         if (m_bgSprite) m_bgSprite->setVisible(false);
 
-        // Fondo del gato con orejas de avión
         m_catBg = CCSprite::create("cat_menu_bg.png");
         if (!m_catBg) m_catBg = CCSprite::createWithSpriteFrameName("cat_menu_bg.png");
         if (m_catBg) {
@@ -1469,7 +1490,6 @@ protected:
             m_catBg->setPosition({w / 2.f, h / 2.f});
             this->addChild(m_catBg, -10);
 
-            // Capa de tinte sutil para que el texto resalte sobre el pelaje del gato
             auto tint = CCLayerColor::create({0, 0, 0, 55}, w, h);
             this->addChild(tint, -9);
         }
@@ -1503,7 +1523,7 @@ protected:
         m_mainLayer->addChild(info);
 
         auto bgBar = CCDrawNode::create();
-        bgBar->drawPolygon({ {0.f, 0.f}, {250.f, 0.f}, {250.f, 18.f}, {0.f, 18.f} }, 4, {0.f, 0.f, 0.f, 0.3f}, 1.f, {1.f, 1.f, 1.f, 0.2f});
+        drawRectPoly(bgBar, 250.f, 18.f, {0.f, 0.f, 0.f, 0.3f}, 1.f, {1.f, 1.f, 1.f, 0.2f});
         bgBar->setPosition({sz.width / 2 - 125.f, sz.height / 2 - 13.f});
         m_mainLayer->addChild(bgBar);
 
@@ -1520,6 +1540,7 @@ protected:
         cancelBtn->setPosition({sz.width / 2, 22.f});
         m_buttonMenu->addChild(cancelBtn);
 
+        applySemiTransparent(m_buttonMenu, 155);
         this->schedule(schedule_selector(AutoGenPopup::onTick), 0.02f);
         return true;
     }
@@ -1529,8 +1550,7 @@ protected:
         float clamped = std::clamp(p, 0.f, 1.f);
         float w = 244.f * clamped;
         if (w > 1.f) {
-            CCPoint pts[4] = {{0.f, 0.f}, {w, 0.f}, {w, 14.f}, {0.f, 14.f}};
-            m_bar->drawPolygon(pts, 4, {0.2f, 0.85f, 0.35f, 0.85f}, 0.f, {0.f, 0.f, 0.f, 0.f});
+            drawRectPoly(m_bar, w, 14.f, {0.2f, 0.85f, 0.35f, 0.85f}, 0.f, {0.f, 0.f, 0.f, 0.f});
         }
         int pct = static_cast<int>(std::round(clamped * 100.f));
         m_pctLbl->setString(fmt::format("{}%", pct).c_str());
@@ -1945,6 +1965,7 @@ protected:
             m_mainLayer->addChild(m_pageLbl);
         }
         rebuild();
+        applySemiTransparent(m_buttonMenu, 155);
         return true;
     }
     virtual void onItem(std::string const& value) = 0;
@@ -2023,7 +2044,6 @@ protected:
         if (!initCat(320.f, 170.f, "Save macro")) return false;
         auto sz = m_mainLayer->getContentSize();
 
-        // Fondo semi-transparente para la entrada de texto
         auto inputBg = CCLayerColor::create({0, 0, 0, 90}, 244.f, 28.f);
         inputBg->setPosition({sz.width / 2 - 122.f, sz.height / 2});
         m_mainLayer->addChild(inputBg);
@@ -2039,6 +2059,7 @@ protected:
         ok->setPosition({sz.width / 2 + 62, 34});
         m_buttonMenu->addChild(cancel);
         m_buttonMenu->addChild(ok);
+        applySemiTransparent(m_buttonMenu, 155);
         return true;
     }
     void onCancel(CCObject*) { this->onClose(nullptr); }
@@ -2163,9 +2184,8 @@ protected:
         const float LCW = 204.f;
         const float RCX = 335.f;
 
-        // Panel izquierdo transparente con borde sutil
         auto pLeft = CCDrawNode::create();
-        pLeft->drawPolygon({ {0.f, 0.f}, {LCW, 0.f}, {LCW, 204.f}, {0.f, 204.f} }, 4, {0.f, 0.f, 0.f, 0.2f}, 1.f, {1.f, 1.f, 1.f, 0.15f});
+        drawRectPoly(pLeft, LCW, 204.f, {0.f, 0.f, 0.f, 0.2f}, 1.f, {1.f, 1.f, 1.f, 0.15f});
         pLeft->setPosition({LCX - LCW / 2.f, 44.f});
         m_mainLayer->addChild(pLeft);
 
@@ -2191,9 +2211,8 @@ protected:
         addGhost("Import", menu_selector(BotPopup::onImport), {LCX - 48.f, 66.f}, .38f);
         addGhost("Inputs", menu_selector(BotPopup::onCopyInputs), {LCX + 48.f, 66.f}, .38f);
 
-        // Panel derecho transparente con borde sutil
         auto pRight = CCDrawNode::create();
-        pRight->drawPolygon({ {0.f, 0.f}, {214.f, 0.f}, {214.f, 204.f}, {0.f, 204.f} }, 4, {0.f, 0.f, 0.f, 0.2f}, 1.f, {1.f, 1.f, 1.f, 0.15f});
+        drawRectPoly(pRight, 214.f, 204.f, {0.f, 0.f, 0.f, 0.2f}, 1.f, {1.f, 1.f, 1.f, 0.15f});
         pRight->setPosition({RCX - 107.f, 44.f});
         m_mainLayer->addChild(pRight);
 
@@ -2264,6 +2283,7 @@ protected:
         addGhost("Delete", menu_selector(BotPopup::onDelete), {W - 42.f, 22.f}, .36f);
 
         showPage();
+        applySemiTransparent(m_buttonMenu, 155);
         return true;
     }
 
