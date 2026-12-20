@@ -144,7 +144,7 @@ static CCSprite* loadCatSprite() {
         return CCSprite::createWithSpriteFrame(sf);
     }
 
-    auto resDir = Mod::get()->getResourcesDir();
+    auto resDir = fs::path(Mod::get()->getResourcesDir().string());
     if (auto s = tryPath(resDir / "cat_menu_bg.png")) return s;
     if (auto s = tryPath(fs::path(Mod::get()->getSaveDir().string()) / "cat_menu_bg.png")) return s;
 
@@ -2595,8 +2595,11 @@ protected:
         }
     }
     void onSetting(CCObject* s) {
-        auto t = static_cast<CCMenuItemToggler*>(s);
-        auto key = static_cast<CCString*>(t->getUserObject("key"))->getCString();
+        auto t = dynamic_cast<CCMenuItemToggler*>(s);
+        if (!t) return;
+        auto keyObj = dynamic_cast<CCString*>(t->getUserObject("key"));
+        if (!keyObj) return;
+        char const* key = keyObj->getCString();
         if (Mod::get()->hasSetting(key)) {
             Mod::get()->setSettingValue<bool>(key, !t->isToggled());
         }
