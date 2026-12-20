@@ -39,7 +39,7 @@ struct Action {
     bool fix = false;
 };
 struct Ev { int off; bool down; };
-struct ThemeInfo { char const* tex; bool tinted; ccColor3B color; };
+struct ThemeInfo { char const* tex; bool useCatBg; };
 
 struct MacroEntry {
     std::string displayName;
@@ -124,7 +124,34 @@ static void setNodeAlpha(CCNode* node, GLubyte alpha) {
     }
 }
 
-static CCNode* makeCatBackground(float w, float h, ThemeInfo const& th) {
+static CCSprite* loadCatSprite() {
+    auto tryPath = [](fs::path const& p) -> CCSprite* {
+        if (p.empty()) return nullptr;
+        std::error_code ec;
+        if (!fs::exists(p, ec)) return nullptr;
+        return CCSprite::create(p.string().c_str());
+    };
+
+    if (auto s = CCSprite::create("cat_menu_bg.png")) return s;
+
+    std::string prefixed = Mod::get()->getID() + "/cat_menu_bg.png";
+    if (auto s = CCSprite::create(prefixed.c_str())) return s;
+
+    if (auto sf = CCSpriteFrameCache::get()->spriteFrameByName("cat_menu_bg.png")) {
+        return CCSprite::createWithSpriteFrame(sf);
+    }
+    if (auto sf = CCSpriteFrameCache::get()->spriteFrameByName(prefixed.c_str())) {
+        return CCSprite::createWithSpriteFrame(sf);
+    }
+
+    auto resDir = Mod::get()->getResourcesDir();
+    if (auto s = tryPath(resDir / "cat_menu_bg.png")) return s;
+    if (auto s = tryPath(fs::path(Mod::get()->getSaveDir().string()) / "cat_menu_bg.png")) return s;
+
+    return nullptr;
+}
+
+static CCNode* makeCatBackground(float w, float h) {
     auto clip = CCClippingNode::create();
     clip->setContentSize({w, h});
     clip->setAnchorPoint({0.f, 0.f});
@@ -135,32 +162,21 @@ static CCNode* makeCatBackground(float w, float h, ThemeInfo const& th) {
     stencil->drawPolygon(rect, 4, {1.f, 1.f, 1.f, 1.f}, 0.f, {0.f, 0.f, 0.f, 0.f});
     clip->setStencil(stencil);
 
-    CCSprite* bg = CCSprite::create("cat_menu_bg.png");
-    if (!bg) {
-        if (auto sf = CCSpriteFrameCache::get()->spriteFrameByName("cat_menu_bg.png")) {
-            bg = CCSprite::createWithSpriteFrame(sf);
-        }
-    }
-
-    if (bg) {
+    if (auto bg = loadCatSprite()) {
         auto cs = bg->getContentSize();
         if (cs.width > 0.f && cs.height > 0.f) {
             float scale = std::max(w / cs.width, h / cs.height);
             bg->setScale(scale);
         }
         bg->setPosition({w * 0.5f, h * 0.5f});
-        if (th.tinted) {
-            bg->setColor(th.color);
-            bg->setOpacity(210);
-        }
+        bg->setOpacity(175);
         clip->addChild(bg, 0);
     } else {
-        auto fallback = CCLayerColor::create(
-            {th.color.r, th.color.g, th.color.b, 220}, w, h);
+        auto fallback = CCLayerColor::create({18, 22, 34, 155}, w, h);
         clip->addChild(fallback, 0);
     }
 
-    auto veil = CCLayerColor::create({10, 12, 18, 95}, w, h);
+    auto veil = CCLayerColor::create({8, 10, 16, 65}, w, h);
     clip->addChild(veil, 1);
     return clip;
 }
@@ -482,14 +498,11 @@ namespace Bot {
     }
 
     inline ThemeInfo theme() {
-        auto name = Mod::get()->getSettingValue<std::string>("theme");
-        if (name == "Dark")   return {"square02_001.png", true, {32, 35, 44}};
-        if (name == "Blue")   return {"square02_001.png", true, {24, 42, 78}};
-        if (name == "Purple") return {"square02_001.png", true, {58, 30, 96}};
-        if (name == "Red")    return {"square02_001.png", true, {96, 28, 34}};
-        if (name == "Green")  return {"square02_001.png", true, {26, 76, 46}};
-        if (name == "Custom") return {"square02_001.png", true, Mod::get()->getSettingValue<ccColor3B>("custom-color")};
-        return {"GJ_square01.png", false, {255, 255, 255}};
+        auto name = Mod::get()->hasSetting("theme")
+            ? Mod::get()->getSettingValue<std::string>("theme")
+            : std::string("Cat");
+        if (name == "GD Style") return {"GJ_square01.png", false};
+        return {"square02_001.png", true};
     }
 
     inline fs::path dir() {
@@ -1508,7 +1521,10 @@ class AutoGenPopup : public Popup {
 protected:
     bool init() override {
         if (!Popup::init(320.f, 140.f, "square02_001.png")) return false;
-        m_bgSprite->setColor({24, 30, 48});
+        if (m_bgSprite) {
+            m_bgSprite->setColor({24, 30, 48});
+            m_bgSprite->setOpacity(185);
+        }
         this->setTitle("Auto Macro");
         auto sz = m_mainLayer->getContentSize();
 
@@ -1534,7 +1550,7 @@ protected:
         m_mainLayer->addChild(m_pctLbl);
 
         auto cancelSpr = ButtonSprite::create("Cancel", 86, true, "goldFont.fnt", "GJ_button_06.png", 24.f, .5f);
-        setNodeAlpha(cancelSpr, 185);
+        setNodeAlpha(cancelSpr, 200);
         auto cancelBtn = CCMenuItemSpriteExtra::create(
             cancelSpr, this, menu_selector(AutoGenPopup::onCancel));
         cancelBtn->setPosition({sz.width / 2, 22.f});
@@ -1814,7 +1830,7 @@ class $modify(BotEnd, EndLevelLayer) {
     }
 };
 
-static ButtonSprite* mkSpr(char const* t, int w, char const* tex, float h = 30.f, float sc = .7f, GLubyte alpha = 185) {
+static ButtonSprite* mkSpr(char const* t, int w, char const* tex, float h = 30.f, float sc = .7f, GLubyte alpha = 215) {
     auto spr = ButtonSprite::create(t, w, true, "goldFont.fnt", tex, h, sc);
     setNodeAlpha(spr, alpha);
     return spr;
@@ -2007,18 +2023,24 @@ protected:
     bool initBase(float w, float h, char const* title) {
         auto th = Bot::theme();
         if (!Popup::init(w, h, th.tex)) return false;
-        if (m_bgSprite) {
-            m_bgSprite->setVisible(false);
-        }
-        if (m_mainLayer) {
-            auto catBg = makeCatBackground(w, h, th);
-            catBg->setID("cat-menu-bg"_spr);
-            m_mainLayer->addChild(catBg, -10);
+        if (th.useCatBg) {
+            if (m_bgSprite) {
+                m_bgSprite->setVisible(false);
+            }
+            if (m_mainLayer) {
+                auto catBg = makeCatBackground(w, h);
+                catBg->setID("cat-menu-bg"_spr);
+                m_mainLayer->addChild(catBg, -10);
+            }
+        } else if (m_bgSprite) {
+            m_bgSprite->setVisible(true);
+            m_bgSprite->setColor({255, 255, 255});
+            m_bgSprite->setOpacity(225);
         }
         this->setTitle(title);
         return true;
     }
-    static CCNode* makePanel(float w, float h, GLubyte opacity = 92) {
+    static CCNode* makePanel(float w, float h, GLubyte opacity = 80) {
         auto p = CCScale9Sprite::create("square02_001.png", {0, 0, 80, 80});
         p->setContentSize({w, h});
         p->setColor({10, 12, 18});
@@ -2026,7 +2048,7 @@ protected:
         return p;
     }
     static CCMenuItemSpriteExtra* makeSoftButton(
-        CCNode* spr, CCObject* target, SEL_MenuHandler cb, GLubyte alpha = 185
+        CCNode* spr, CCObject* target, SEL_MenuHandler cb, GLubyte alpha = 210
     ) {
         setNodeAlpha(spr, alpha);
         return CCMenuItemSpriteExtra::create(spr, target, cb);
@@ -2061,7 +2083,7 @@ protected:
 
         auto h = CCLabelBMFont::create(hint, "bigFont.fnt");
         h->setScale(.34f);
-        h->setOpacity(195);
+        h->setOpacity(205);
         h->setPosition({LW / 2, m_H - 42.f});
         m_mainLayer->addChild(h);
 
@@ -2074,8 +2096,8 @@ protected:
                 s->setFlipX(true); s->setScale(.55f);
                 nSpr = s;
             } else nSpr = mkSpr(">", 40, "GJ_button_04.png", 24.f, .6f);
-            m_prev = makeSoftButton(pSpr, this, menu_selector(ListPopup::onPrev), 200);
-            m_next = makeSoftButton(nSpr, this, menu_selector(ListPopup::onNext), 200);
+            m_prev = makeSoftButton(pSpr, this, menu_selector(ListPopup::onPrev), 215);
+            m_next = makeSoftButton(nSpr, this, menu_selector(ListPopup::onNext), 215);
             m_prev->setPosition({LW / 2 - 60.f, 18.f});
             m_next->setPosition({LW / 2 + 60.f, 18.f});
             m_buttonMenu->addChild(m_prev);
@@ -2107,7 +2129,7 @@ protected:
             size_t k = static_cast<size_t>(m_page) * PER_PAGE + i;
             if (k >= m_items.size()) break;
             int r = i / COLS, c = i % COLS;
-            auto spr = mkSpr(" ", 164, m_tex, 30.f, .6f, 185);
+            auto spr = mkSpr(" ", 164, m_tex, 30.f, .6f, 215);
             float cw = spr->getContentSize().width;
             auto lbl = CCLabelBMFont::create(m_items[k].first.c_str(), "bigFont.fnt");
             fitLabel(lbl, cw - 22.f, .44f);
@@ -2174,8 +2196,8 @@ protected:
         m_input->setPosition({sz.width / 2, sz.height / 2 + 14});
         m_input->setString(Bot::levelName());
         m_mainLayer->addChild(m_input);
-        auto cancel = makeSoftButton(mkSpr("Cancel", 92, "GJ_button_06.png"), this, menu_selector(SavePopup::onCancel), 185);
-        auto ok = makeSoftButton(mkSpr("Save", 92, "GJ_button_01.png"), this, menu_selector(SavePopup::onSave), 185);
+        auto cancel = makeSoftButton(mkSpr("Cancel", 92, "GJ_button_06.png"), this, menu_selector(SavePopup::onCancel), 215);
+        auto ok = makeSoftButton(mkSpr("Save", 92, "GJ_button_01.png"), this, menu_selector(SavePopup::onSave), 215);
         cancel->setPosition({sz.width / 2 - 62, 34});
         ok->setPosition({sz.width / 2 + 62, 34});
         m_buttonMenu->addChild(cancel);
@@ -2265,7 +2287,7 @@ protected:
     CCMenuItemToggler* addTog(SEL_MenuHandler h, bool on, CCPoint p, float sc = .6f, int pg = -1) {
         auto t = CCMenuItemToggler::createWithStandardSprites(this, h, sc);
         t->toggle(on);
-        setNodeAlpha(t, 215);
+        setNodeAlpha(t, 225);
         t->setPosition(p);
         m_buttonMenu->addChild(t);
         return reg(pg, t);
@@ -2278,17 +2300,25 @@ protected:
         m_mainLayer->addChild(l);
         return reg(pg, l);
     }
-    CCMenuItemSpriteExtra* addBtn(CCNode* spr, SEL_MenuHandler h, CCPoint p, int pg = -1, GLubyte alpha = 185) {
+    CCMenuItemSpriteExtra* addBtn(CCNode* spr, SEL_MenuHandler h, CCPoint p, int pg = -1, GLubyte alpha = 215) {
         auto b = makeSoftButton(spr, this, h, alpha);
         b->setPosition(p);
         m_buttonMenu->addChild(b);
         return reg(pg, b);
     }
-    CCNode* addPanel(float w, float h, CCPoint p, int pg = -1, GLubyte opacity = 92) {
+    CCNode* addPanel(float w, float h, CCPoint p, int pg = -1, GLubyte opacity = 78) {
         auto pn = makePanel(w, h, opacity);
         pn->setPosition(p);
         m_mainLayer->addChild(pn);
         return reg(pg, pn);
+    }
+    CCNode* addDarkPill(float w, float h, CCPoint p, GLubyte alpha = 175, int pg = -1) {
+        auto pill = CCLayerColor::create({7, 9, 16, alpha}, w, h);
+        pill->ignoreAnchorPointForPosition(false);
+        pill->setAnchorPoint({0.5f, 0.5f});
+        pill->setPosition(p);
+        m_mainLayer->addChild(pill, -1);
+        return reg(pg, pill);
     }
     void addRow(std::vector<RowItem> items, float cx, float y, float gap, float maxW, int pg = -1) {
         float sumW = 0.f;
@@ -2316,7 +2346,7 @@ protected:
             s->setScale(sc);
             return s;
         }
-        return mkSpr(flip ? ">" : "<", 24, "GJ_button_04.png", 18.f, .5f, 185);
+        return mkSpr(flip ? ">" : "<", 24, "GJ_button_04.png", 18.f, .5f, 215);
     }
     void drawDots() {
         m_dots->clear();
@@ -2339,70 +2369,73 @@ protected:
         const float LCW = 204.f;
         const float RCX = 335.f;
 
-        addPanel(LCW, 100.f, {LCX, 198.f}, -1, 95);
+        addPanel(LCW, 100.f, {LCX, 198.f}, -1, 78);
         std::string act = "ACTIONS: " + std::to_string(Bot::macro.size());
         auto actLbl = addLabel(act.c_str(), "bigFont.fnt", {26.f, 234.f}, .26f, true);
         fitLabel(actLbl, 64.f, .26f);
         addLabel("MACRO", "goldFont.fnt", {LCX, 234.f}, .54f);
 
         CCNode* infoSpr = frameIcon("GJ_infoIcon_001.png", .56f);
-        if (!infoSpr) infoSpr = mkSpr("?", 22, "GJ_button_04.png", 18.f, .5f, 185);
-        addBtn(infoSpr, menu_selector(BotPopup::onInfo), {206.f, 234.f}, -1, 220);
+        if (!infoSpr) infoSpr = mkSpr("?", 22, "GJ_button_04.png", 18.f, .5f, 215);
+        addBtn(infoSpr, menu_selector(BotPopup::onInfo), {206.f, 234.f}, -1, 230);
 
         addTog(menu_selector(BotPopup::onRecordTog), Bot::recording, {LCX - 42.f, 208.f}, .8f);
         addTog(menu_selector(BotPopup::onPlay), Bot::playing, {LCX + 42.f, 208.f}, .8f);
         addLabel("RECORD", "bigFont.fnt", {LCX - 42.f, 187.f}, .27f);
         addLabel("PLAY", "bigFont.fnt", {LCX + 42.f, 187.f}, .27f);
 
+        addDarkPill(162.f, 26.f, {LCX, 164.f}, 165);
         addRow({
-            {mkSpr("Save", 66, "GJ_button_01.png", 20.f, .46f, 185), menu_selector(BotPopup::onSave)},
-            {mkSpr("Load", 66, "GJ_button_01.png", 20.f, .46f, 185), menu_selector(BotPopup::onLoad)},
+            {mkSpr("Save", 66, "GJ_button_01.png", 20.f, .46f, 220), menu_selector(BotPopup::onSave)},
+            {mkSpr("Load", 66, "GJ_button_01.png", 20.f, .46f, 220), menu_selector(BotPopup::onLoad)},
         }, LCX, 164.f, 10.f, LCW - 20.f);
 
-        addPanel(LCW, 96.f, {LCX, 92.f}, -1, 95);
+        addPanel(LCW, 96.f, {LCX, 92.f}, -1, 78);
         addLabel("TOOLS", "goldFont.fnt", {LCX, 127.f}, .48f);
 
+        addDarkPill(178.f, 26.f, {LCX, 101.f}, 180);
         addRow({
-            {mkSpr(Bot::autoOn ? "Stop Auto" : "Auto Macro", 168, "GJ_button_02.png", 20.f, .42f, 185), menu_selector(BotPopup::onAuto)},
+            {mkSpr(Bot::autoOn ? "Stop Auto" : "Auto Macro", 168, "GJ_button_02.png", 20.f, .42f, 225), menu_selector(BotPopup::onAuto)},
         }, LCX, 101.f, 0.f, LCW - 16.f);
 
         CCNode* folder = makeFolderIcon();
         fitTo(folder, 26.f);
         addBtn(folder, menu_selector(BotPopup::onImport), {LCX - 78.f, 66.f}, -1, 255);
 
+        addDarkPill(142.f, 26.f, {LCX + 18.f, 66.f}, 180);
         addRow({
-            {mkSpr("Coords", 60, "GJ_button_01.png", 20.f, .42f, 185), menu_selector(BotPopup::onSave)},
-            {mkSpr("Inputs", 60, "GJ_button_02.png", 20.f, .42f, 185), menu_selector(BotPopup::onCopyInputs)},
+            {mkSpr("Coords", 60, "GJ_button_01.png", 20.f, .42f, 225), menu_selector(BotPopup::onSave)},
+            {mkSpr("Inputs", 60, "GJ_button_02.png", 20.f, .42f, 225), menu_selector(BotPopup::onCopyInputs)},
         }, LCX + 18.f, 66.f, 8.f, LCW - 56.f);
 
-        addPanel(214.f, 204.f, {RCX, 146.f}, -1, 95);
+        addPanel(214.f, 204.f, {RCX, 146.f}, -1, 78);
         m_dots = CCDrawNode::create();
         m_dots->setPosition({RCX, 213.f});
         m_mainLayer->addChild(m_dots);
-        addBtn(arrowSpr(false, .46f), menu_selector(BotPopup::onPagePrev), {250.f, 228.f}, -1, 215);
-        addBtn(arrowSpr(true,  .46f), menu_selector(BotPopup::onPageFlip), {420.f, 228.f}, -1, 215);
+        addBtn(arrowSpr(false, .46f), menu_selector(BotPopup::onPagePrev), {250.f, 228.f}, -1, 225);
+        addBtn(arrowSpr(true,  .46f), menu_selector(BotPopup::onPageFlip), {420.f, 228.f}, -1, 225);
 
         addLabel("HACKS", "goldFont.fnt", {RCX, 228.f}, .56f, false, 0);
 
-        addPanel(190.f, 25.f, {RCX, 192.f}, 0, 65);
+        addPanel(190.f, 25.f, {RCX, 192.f}, 0, 62);
         addLabel("Speedhack", "bigFont.fnt", {248.f, 192.f}, .29f, true, 0);
         m_speedLbl = addLabel(fmt::format("{:.2f}", Bot::speedValue()).c_str(), "bigFont.fnt", {366.f, 192.f}, .29f, false, 0);
-        addBtn(arrowSpr(false, .30f), menu_selector(BotPopup::onSpeedMinus), {342.f, 192.f}, 0, 215);
-        addBtn(arrowSpr(true,  .30f), menu_selector(BotPopup::onSpeedPlus),  {390.f, 192.f}, 0, 215);
+        addBtn(arrowSpr(false, .30f), menu_selector(BotPopup::onSpeedMinus), {342.f, 192.f}, 0, 225);
+        addBtn(arrowSpr(true,  .30f), menu_selector(BotPopup::onSpeedPlus),  {390.f, 192.f}, 0, 225);
         addTog(menu_selector(BotPopup::onSpeedTog), Bot::speedOn, {414.f, 192.f}, .50f, 0);
 
-        addPanel(190.f, 25.f, {RCX, 163.f}, 0, 65);
+        addPanel(190.f, 25.f, {RCX, 163.f}, 0, 62);
         addLabel("Noclip", "bigFont.fnt", {248.f, 163.f}, .29f, true, 0);
         addTog(menu_selector(BotPopup::onNoclip), Bot::noclip, {414.f, 163.f}, .50f, 0);
 
-        addPanel(190.f, 25.f, {RCX, 134.f}, 0, 65);
+        addPanel(190.f, 25.f, {RCX, 134.f}, 0, 62);
         addLabel("Input Fixes", "bigFont.fnt", {248.f, 134.f}, .29f, true, 0);
         auto fixT = addTog(menu_selector(BotPopup::onSetting), Bot::setBDef("input-fixes", true), {414.f, 134.f}, .50f, 0);
         fixT->setUserObject("key", CCString::create("input-fixes"));
 
         auto tip = addLabel("Clock button (top right) toggles speed in a level", "bigFont.fnt", {RCX, 92.f}, .24f, false, 0);
         fitLabel(tip, 188.f, .24f);
-        tip->setOpacity(175);
+        tip->setOpacity(185);
 
         addLabel("SETTINGS", "goldFont.fnt", {RCX, 228.f}, .56f, false, 1);
         struct Row { char const* text; char const* key; bool def; };
@@ -2415,7 +2448,7 @@ protected:
         };
         float y = 198.f;
         for (auto& r : rows) {
-            addPanel(190.f, 22.f, {RCX, y}, 1, 65);
+            addPanel(190.f, 22.f, {RCX, y}, 1, 62);
             auto lbl = addLabel(r.text, "bigFont.fnt", {248.f, y}, .27f, true, 1);
             fitLabel(lbl, 140.f, .27f);
             auto t = addTog(menu_selector(BotPopup::onSetting), Bot::setBDef(r.key, r.def), {414.f, y}, .48f, 1);
@@ -2425,25 +2458,25 @@ protected:
 
         addLabel("EXTRAS", "goldFont.fnt", {RCX, 228.f}, .56f, false, 2);
 
-        addPanel(190.f, 25.f, {RCX, 192.f}, 2, 65);
+        addPanel(190.f, 25.f, {RCX, 192.f}, 2, 62);
         addLabel("Layout Mode", "bigFont.fnt", {248.f, 192.f}, .29f, true, 2);
         addTog(menu_selector(BotPopup::onLayoutMode), Bot::layoutMode, {414.f, 192.f}, .50f, 2);
 
-        addPanel(190.f, 25.f, {RCX, 163.f}, 2, 65);
+        addPanel(190.f, 25.f, {RCX, 163.f}, 2, 62);
         addLabel("TPS Bypass", "bigFont.fnt", {248.f, 163.f}, .29f, true, 2);
         m_tpsLbl = addLabel(std::to_string(Bot::tpsValue).c_str(), "bigFont.fnt", {366.f, 163.f}, .29f, false, 2);
-        addBtn(arrowSpr(false, .30f), menu_selector(BotPopup::onTpsMinus), {342.f, 163.f}, 2, 215);
-        addBtn(arrowSpr(true,  .30f), menu_selector(BotPopup::onTpsPlus),  {390.f, 163.f}, 2, 215);
+        addBtn(arrowSpr(false, .30f), menu_selector(BotPopup::onTpsMinus), {342.f, 163.f}, 2, 225);
+        addBtn(arrowSpr(true,  .30f), menu_selector(BotPopup::onTpsPlus),  {390.f, 163.f}, 2, 225);
         addTog(menu_selector(BotPopup::onTpsTog), Bot::tpsOn, {414.f, 163.f}, .50f, 2);
 
-        addPanel(190.f, 25.f, {RCX, 134.f}, 2, 65);
+        addPanel(190.f, 25.f, {RCX, 134.f}, 2, 62);
         addLabel("PathFinder", "bigFont.fnt", {248.f, 134.f}, .29f, true, 2);
         addTog(menu_selector(BotPopup::onPathFinder), GatoPathFinder::isRunning(), {414.f, 134.f}, .50f, 2);
 
         std::string mode = GatoPathFinder::isRunning() ? "PathFinder" : Bot::generating ? "Generating" : Bot::autoOn ? "Auto Macro" : Bot::recording ? "Recording" : Bot::playing ? "Playing" : "Idle";
         std::string nm = !Bot::macroName.empty() ? Bot::macroName : (Bot::macro.empty() ? "none" : "unsaved");
         std::string st = nm + " | " + mode;
-        addPanel(190.f, 22.f, {W / 2, 22.f}, -1, 90);
+        addDarkPill(192.f, 22.f, {W / 2, 22.f}, 165);
         auto stLbl = addLabel(st.c_str(), "bigFont.fnt", {W / 2, 22.f}, .27f);
         fitLabel(stLbl, 176.f, .27f);
 
