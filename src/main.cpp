@@ -125,30 +125,7 @@ static void setNodeAlpha(CCNode* node, GLubyte alpha) {
 }
 
 static CCSprite* loadCatSprite() {
-    auto tryPath = [](fs::path const& p) -> CCSprite* {
-        if (p.empty()) return nullptr;
-        std::error_code ec;
-        if (!fs::exists(p, ec)) return nullptr;
-        return CCSprite::create(p.string().c_str());
-    };
-
-    if (auto s = CCSprite::create("cat_menu_bg.png")) return s;
-
-    std::string prefixed = Mod::get()->getID() + "/cat_menu_bg.png";
-    if (auto s = CCSprite::create(prefixed.c_str())) return s;
-
-    if (auto sf = CCSpriteFrameCache::get()->spriteFrameByName("cat_menu_bg.png")) {
-        return CCSprite::createWithSpriteFrame(sf);
-    }
-    if (auto sf = CCSpriteFrameCache::get()->spriteFrameByName(prefixed.c_str())) {
-        return CCSprite::createWithSpriteFrame(sf);
-    }
-
-    auto resDir = fs::path(Mod::get()->getResourcesDir().string());
-    if (auto s = tryPath(resDir / "cat_menu_bg.png")) return s;
-    if (auto s = tryPath(fs::path(Mod::get()->getSaveDir().string()) / "cat_menu_bg.png")) return s;
-
-    return nullptr;
+    return CCSprite::create("cat_menu_bg.png"_spr);
 }
 
 static CCNode* makeCatBackground(float w, float h) {
