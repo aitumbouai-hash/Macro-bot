@@ -9,7 +9,7 @@
   "tags": ["utility", "universal"],
   "resources": {
     "sprites": [
-      "cat_menu_bg.png"
+      "resources/cat_menu_bg.png"
     ]
   },
   "settings": {
