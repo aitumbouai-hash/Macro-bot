@@ -133,10 +133,12 @@ static CCNode* makeCatBackground(float w, float h) {
     clip->setContentSize({w, h});
     clip->setAnchorPoint({0.f, 0.f});
     clip->setPosition({0.f, 0.f});
+    clip->setAlphaThreshold(0.05f);
 
-    auto stencil = CCDrawNode::create();
-    CCPoint rect[4] = {{0.f, 0.f}, {w, 0.f}, {w, h}, {0.f, h}};
-    stencil->drawPolygon(rect, 4, {1.f, 1.f, 1.f, 1.f}, 0.f, {0.f, 0.f, 0.f, 0.f});
+    auto stencil = CCScale9Sprite::create("square02_001.png", {0, 0, 80, 80});
+    stencil->setContentSize({w, h});
+    stencil->setAnchorPoint({0.5f, 0.5f});
+    stencil->setPosition({w * 0.5f, h * 0.5f});
     clip->setStencil(stencil);
 
     if (auto bg = loadCatSprite()) {
@@ -146,15 +148,21 @@ static CCNode* makeCatBackground(float w, float h) {
             bg->setScale(scale);
         }
         bg->setPosition({w * 0.5f, h * 0.5f});
-        bg->setOpacity(175);
+        bg->setOpacity(255);
         clip->addChild(bg, 0);
     } else {
-        auto fallback = CCLayerColor::create({18, 22, 34, 155}, w, h);
+        auto fallback = CCLayerColor::create({18, 22, 34, 255}, w, h);
         clip->addChild(fallback, 0);
     }
 
-    auto veil = CCLayerColor::create({8, 10, 16, 65}, w, h);
-    clip->addChild(veil, 1);
+    auto border = CCScale9Sprite::create("GJ_square01.png", {0, 0, 80, 80});
+    border->setContentSize({w, h});
+    border->setAnchorPoint({0.5f, 0.5f});
+    border->setPosition({w * 0.5f, h * 0.5f});
+    border->setColor({255, 255, 255});
+    border->setOpacity(225);
+    clip->addChild(border, 2);
+
     return clip;
 }
 
@@ -2361,7 +2369,6 @@ protected:
         addLabel("RECORD", "bigFont.fnt", {LCX - 42.f, 187.f}, .27f);
         addLabel("PLAY", "bigFont.fnt", {LCX + 42.f, 187.f}, .27f);
 
-        addDarkPill(162.f, 26.f, {LCX, 164.f}, 165);
         addRow({
             {mkSpr("Save", 66, "GJ_button_01.png", 20.f, .46f, 220), menu_selector(BotPopup::onSave)},
             {mkSpr("Load", 66, "GJ_button_01.png", 20.f, .46f, 220), menu_selector(BotPopup::onLoad)},
@@ -2370,7 +2377,6 @@ protected:
         addPanel(LCW, 96.f, {LCX, 92.f}, -1, 78);
         addLabel("TOOLS", "goldFont.fnt", {LCX, 127.f}, .48f);
 
-        addDarkPill(178.f, 26.f, {LCX, 101.f}, 180);
         addRow({
             {mkSpr(Bot::autoOn ? "Stop Auto" : "Auto Macro", 168, "GJ_button_02.png", 20.f, .42f, 225), menu_selector(BotPopup::onAuto)},
         }, LCX, 101.f, 0.f, LCW - 16.f);
@@ -2379,7 +2385,6 @@ protected:
         fitTo(folder, 26.f);
         addBtn(folder, menu_selector(BotPopup::onImport), {LCX - 78.f, 66.f}, -1, 255);
 
-        addDarkPill(142.f, 26.f, {LCX + 18.f, 66.f}, 180);
         addRow({
             {mkSpr("Coords", 60, "GJ_button_01.png", 20.f, .42f, 225), menu_selector(BotPopup::onSave)},
             {mkSpr("Inputs", 60, "GJ_button_02.png", 20.f, .42f, 225), menu_selector(BotPopup::onCopyInputs)},
@@ -2453,7 +2458,6 @@ protected:
         std::string mode = GatoPathFinder::isRunning() ? "PathFinder" : Bot::generating ? "Generating" : Bot::autoOn ? "Auto Macro" : Bot::recording ? "Recording" : Bot::playing ? "Playing" : "Idle";
         std::string nm = !Bot::macroName.empty() ? Bot::macroName : (Bot::macro.empty() ? "none" : "unsaved");
         std::string st = nm + " | " + mode;
-        addDarkPill(192.f, 22.f, {W / 2, 22.f}, 165);
         auto stLbl = addLabel(st.c_str(), "bigFont.fnt", {W / 2, 22.f}, .27f);
         fitLabel(stLbl, 176.f, .27f);
 
