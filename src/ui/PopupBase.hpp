@@ -55,7 +55,7 @@ protected:
         setNodeAlpha(spr, alpha);
         if (m_theme.kind == ThemeKind::Geode) {
             if (auto rgba = dynamic_cast<CCRGBAProtocol*>(spr)) {
-                rgba->setColor({72, 148, 214});
+                rgba->setColor(ccColor3B{72, 148, 214});
             }
         }
         return CCMenuItemSpriteExtra::create(spr, target, cb);
