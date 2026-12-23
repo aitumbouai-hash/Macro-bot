@@ -47,6 +47,324 @@ struct MacroEntry {
 
 namespace {
 
+enum class MacroContentKind {
+    Gdr2Binary,
+    GdrMsgpack,
+    JsonObject,
+    Unknown,
+};
+
+static MacroContentKind detectMacroContent(fs::path const& path, std::string& ioError) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        ioError = "Could not open the selected file (check storage access).";
+        return MacroContentKind::Unknown;
+    }
+
+    char buf[16]{};
+    f.read(buf, sizeof(buf));
+    std::streamsize n = f.gcount();
+    if (n <= 0) {
+        ioError = "Unsupported macro format.";
+        return MacroContentKind::Unknown;
+    }
+
+    if (n >= 3 && buf[0] == 'G' && buf[1] == 'D' && buf[2] == 'R') {
+        return MacroContentKind::Gdr2Binary;
+    }
+
+    unsigned char first = static_cast<unsigned char>(buf[0]);
+    if ((first >= 0x80 && first <= 0x8f) || first == 0xde || first == 0xdf) {
+        return MacroContentKind::GdrMsgpack;
+    }
+
+    std::streamsize i = 0;
+    if (n >= 3 &&
+        static_cast<unsigned char>(buf[0]) == 0xEF &&
+        static_cast<unsigned char>(buf[1]) == 0xBB &&
+        static_cast<unsigned char>(buf[2]) == 0xBF) {
+        i = 3;
+    }
+    while (i < n && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) {
+        ++i;
+    }
+    if (i < n && buf[i] == '{') {
+        return MacroContentKind::JsonObject;
+    }
+
+    ioError = "Unsupported macro format.";
+    return MacroContentKind::Unknown;
+}
+
+class MsgPackReader {
+public:
+    static constexpr int MAX_DEPTH = 16;
+    static constexpr size_t MAX_ELEMENTS = 1'000'000;
+
+    explicit MsgPackReader(std::span<std::uint8_t const> data) : m_data(data) {}
+
+    struct Value {
+        enum class Type {
+            Nil,
+            Bool,
+            Uint,
+            Int,
+            Float,
+            Str,
+            Array,
+            Map,
+        };
+
+        Type type = Type::Nil;
+        bool b = false;
+        uint64_t u = 0;
+        int64_t i = 0;
+        double f = 0.0;
+        std::string str;
+        std::vector<Value> arr;
+        std::vector<std::pair<std::string, Value>> map;
+
+        bool asBool(bool& out) const {
+            if (type != Type::Bool) return false;
+            out = b;
+            return true;
+        }
+
+        bool asInt64(int64_t& out) const {
+            if (type == Type::Int) { out = i; return true; }
+            if (type == Type::Uint) {
+                if (u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
+                out = static_cast<int64_t>(u);
+                return true;
+            }
+            return false;
+        }
+
+        bool asDouble(double& out) const {
+            if (type == Type::Float) { out = f; return true; }
+            if (type == Type::Int) { out = static_cast<double>(i); return true; }
+            if (type == Type::Uint) { out = static_cast<double>(u); return true; }
+            return false;
+        }
+
+        Value const* find(char const* key) const {
+            if (type != Type::Map) return nullptr;
+            for (auto const& [k, v] : map) {
+                if (k == key) return &v;
+            }
+            return nullptr;
+        }
+    };
+
+    bool readValue(Value& out, int depth = 0) {
+        if (depth > MAX_DEPTH || m_data.empty()) return false;
+
+        std::uint8_t b = m_data.front();
+        m_data = m_data.subspan(1);
+
+        if (b <= 0x7f) {
+            out = Value{};
+            out.type = Value::Type::Uint;
+            out.u = b;
+            return true;
+        }
+        if (b >= 0x80 && b <= 0x8f) {
+            return readMap(static_cast<size_t>(b & 0x0f), out, depth);
+        }
+        if (b >= 0x90 && b <= 0x9f) {
+            return readArray(static_cast<size_t>(b & 0x0f), out, depth);
+        }
+        if (b >= 0xa0 && b <= 0xbf) {
+            return readStr(static_cast<size_t>(b & 0x1f), out);
+        }
+        if (b >= 0xe0) {
+            out = Value{};
+            out.type = Value::Type::Int;
+            out.i = static_cast<int8_t>(b);
+            return true;
+        }
+
+        switch (b) {
+            case 0xc0:
+                out = Value{};
+                out.type = Value::Type::Nil;
+                return true;
+            case 0xc2:
+                out = Value{};
+                out.type = Value::Type::Bool;
+                out.b = false;
+                return true;
+            case 0xc3:
+                out = Value{};
+                out.type = Value::Type::Bool;
+                out.b = true;
+                return true;
+            case 0xca: {
+                uint32_t raw = 0;
+                if (!readBE(raw)) return false;
+                out = Value{};
+                out.type = Value::Type::Float;
+                out.f = static_cast<double>(std::bit_cast<float>(raw));
+                return true;
+            }
+            case 0xcb: {
+                uint64_t raw = 0;
+                if (!readBE(raw)) return false;
+                out = Value{};
+                out.type = Value::Type::Float;
+                out.f = std::bit_cast<double>(raw);
+                return true;
+            }
+            case 0xcc: {
+                uint8_t v = 0;
+                if (!readBytes(&v, 1)) return false;
+                out = Value{}; out.type = Value::Type::Uint; out.u = v;
+                return true;
+            }
+            case 0xcd: {
+                uint16_t v = 0;
+                if (!readBE(v)) return false;
+                out = Value{}; out.type = Value::Type::Uint; out.u = v;
+                return true;
+            }
+            case 0xce: {
+                uint32_t v = 0;
+                if (!readBE(v)) return false;
+                out = Value{}; out.type = Value::Type::Uint; out.u = v;
+                return true;
+            }
+            case 0xcf: {
+                uint64_t v = 0;
+                if (!readBE(v)) return false;
+                out = Value{}; out.type = Value::Type::Uint; out.u = v;
+                return true;
+            }
+            case 0xd0: {
+                int8_t v = 0;
+                if (!readBytes(&v, 1)) return false;
+                out = Value{}; out.type = Value::Type::Int; out.i = v;
+                return true;
+            }
+            case 0xd1: {
+                int16_t v = 0;
+                if (!readBE(v)) return false;
+                out = Value{}; out.type = Value::Type::Int; out.i = v;
+                return true;
+            }
+            case 0xd2: {
+                int32_t v = 0;
+                if (!readBE(v)) return false;
+                out = Value{}; out.type = Value::Type::Int; out.i = v;
+                return true;
+            }
+            case 0xd3: {
+                int64_t v = 0;
+                if (!readBE(v)) return false;
+                out = Value{}; out.type = Value::Type::Int; out.i = v;
+                return true;
+            }
+            case 0xd9: {
+                uint8_t len = 0;
+                if (!readBytes(&len, 1)) return false;
+                return readStr(len, out);
+            }
+            case 0xda: {
+                uint16_t len = 0;
+                if (!readBE(len)) return false;
+                return readStr(len, out);
+            }
+            case 0xdb: {
+                uint32_t len = 0;
+                if (!readBE(len)) return false;
+                return readStr(len, out);
+            }
+            case 0xdc: {
+                uint16_t len = 0;
+                if (!readBE(len)) return false;
+                return readArray(len, out, depth);
+            }
+            case 0xdd: {
+                uint32_t len = 0;
+                if (!readBE(len)) return false;
+                return readArray(len, out, depth);
+            }
+            case 0xde: {
+                uint16_t len = 0;
+                if (!readBE(len)) return false;
+                return readMap(len, out, depth);
+            }
+            case 0xdf: {
+                uint32_t len = 0;
+                if (!readBE(len)) return false;
+                return readMap(len, out, depth);
+            }
+            default:
+                return false;
+        }
+    }
+
+private:
+    std::span<std::uint8_t const> m_data;
+
+    bool readBytes(void* dst, size_t n) {
+        if (n > m_data.size()) return false;
+        if (n > 0) std::memcpy(dst, m_data.data(), n);
+        m_data = m_data.subspan(n);
+        return true;
+    }
+
+    template <typename T>
+    bool readBE(T& out) {
+        static_assert(std::is_trivially_copyable_v<T>);
+        using UInt = std::conditional_t<sizeof(T) == 2, uint16_t,
+                     std::conditional_t<sizeof(T) == 4, uint32_t, uint64_t>>;
+        UInt bits = 0;
+        if (!readBytes(&bits, sizeof(bits))) return false;
+        if constexpr (std::endian::native == std::endian::little) {
+            bits = std::byteswap(bits);
+        }
+        out = std::bit_cast<T>(bits);
+        return true;
+    }
+
+    bool readStr(size_t len, Value& out) {
+        if (len > m_data.size()) return false;
+        out = Value{};
+        out.type = Value::Type::Str;
+        out.str.assign(reinterpret_cast<char const*>(m_data.data()), len);
+        m_data = m_data.subspan(len);
+        return true;
+    }
+
+    bool readArray(size_t len, Value& out, int depth) {
+        if (len > MAX_ELEMENTS || depth + 1 > MAX_DEPTH) return false;
+        out = Value{};
+        out.type = Value::Type::Array;
+        out.arr.reserve(std::min(len, static_cast<size_t>(4096)));
+        for (size_t i = 0; i < len; ++i) {
+            Value elem;
+            if (!readValue(elem, depth + 1)) return false;
+            out.arr.push_back(std::move(elem));
+        }
+        return true;
+    }
+
+    bool readMap(size_t len, Value& out, int depth) {
+        if (len > MAX_ELEMENTS || depth + 1 > MAX_DEPTH) return false;
+        out = Value{};
+        out.type = Value::Type::Map;
+        out.map.reserve(std::min(len, static_cast<size_t>(64)));
+        for (size_t i = 0; i < len; ++i) {
+            Value key;
+            if (!readValue(key, depth + 1) || key.type != Value::Type::Str) return false;
+            Value val;
+            if (!readValue(val, depth + 1)) return false;
+            out.map.emplace_back(std::move(key.str), std::move(val));
+        }
+        return true;
+    }
+};
+
 class GDR2Reader {
 public:
     explicit GDR2Reader(std::span<std::uint8_t const> data) : m_data(data) {}
@@ -609,7 +927,7 @@ namespace Bot {
         }
         std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
         if (data.size() < 4 || data[0] != 'G' || data[1] != 'D' || data[2] != 'R') {
-            importError = "Invalid GDR header.";
+            importError = "Unsupported GDR format.";
             return false;
         }
 
@@ -687,6 +1005,89 @@ namespace Bot {
         std::sort(m.begin(), m.end(), [](auto& x, auto& y){ return x.frame < y.frame; });
         outName = clean(path.stem().string());
         if (outName.empty()) outName = "imported_gdr2";
+        outMacro = std::move(m);
+        return true;
+    }
+
+    inline bool parseGdrMsgpack(fs::path const& path, std::vector<Action>& outMacro, std::string& outName) {
+        importError.clear();
+        std::ifstream f(path, std::ios::binary);
+        if (!f) {
+            importError = "Could not open GDR MessagePack file.";
+            return false;
+        }
+        std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        if (data.empty()) {
+            importError = "Unsupported GDR format.";
+            return false;
+        }
+
+        MsgPackReader reader(data);
+        MsgPackReader::Value root;
+        if (!reader.readValue(root, 0) || root.type != MsgPackReader::Value::Type::Map) {
+            importError = "Unsupported GDR format.";
+            return false;
+        }
+
+        double framerate = static_cast<double>(BASE_TPS);
+        if (auto const* fpsVal = root.find("framerate")) {
+            double tmp = 0.0;
+            if (fpsVal->asDouble(tmp) && tmp > 0.0) {
+                framerate = tmp;
+            }
+        }
+        double scale = static_cast<double>(BASE_TPS) / framerate;
+
+        auto const* inputsVal = root.find("inputs");
+        if (!inputsVal || inputsVal->type != MsgPackReader::Value::Type::Array || inputsVal->arr.empty()) {
+            importError = "Unsupported GDR format.";
+            return false;
+        }
+
+        std::vector<Action> m;
+        m.reserve(inputsVal->arr.size());
+
+        for (auto const& item : inputsVal->arr) {
+            if (item.type != MsgPackReader::Value::Type::Map) continue;
+
+            int64_t frameRaw = 0;
+            int64_t btnRaw = 1;
+            bool down = true;
+            bool is2P = false;
+            double subframe = 0.0;
+
+            if (auto const* v = item.find("frame")) {
+                if (!v->asInt64(frameRaw)) continue;
+            } else {
+                continue;
+            }
+            if (auto const* v = item.find("btn")) {
+                v->asInt64(btnRaw);
+            }
+            if (auto const* v = item.find("down")) {
+                v->asBool(down);
+            }
+            if (auto const* v = item.find("2p")) {
+                v->asBool(is2P);
+            }
+            if (auto const* v = item.find("subframe")) {
+                v->asDouble(subframe);
+            }
+
+            int frame = static_cast<int>(std::llround((static_cast<double>(frameRaw) + subframe) * scale));
+            Action act{frame, static_cast<int>(btnRaw), down, !is2P};
+            act.subframe = subframe;
+            m.push_back(act);
+        }
+
+        if (m.empty()) {
+            importError = "Unsupported GDR format.";
+            return false;
+        }
+
+        std::sort(m.begin(), m.end(), [](auto& x, auto& y) { return x.frame < y.frame; });
+        outName = clean(path.stem().string());
+        if (outName.empty()) outName = "imported";
         outMacro = std::move(m);
         return true;
     }
@@ -890,26 +1291,23 @@ namespace Bot {
     inline bool loadFromPath(fs::path const& p, std::vector<Action>& outMacro, std::string& outName, bool* outIsXdJson = nullptr) {
         importError.clear();
         if (outIsXdJson) *outIsXdJson = false;
-        auto fn = p.filename().string();
-        std::string lower = toLowerCopy(fn);
-        std::string ext = toLowerCopy(p.extension().string());
 
-        if (ext == ".gdr2" || ext == ".gdr" || isGdrBinaryHeader(p)) {
-            if (outIsXdJson) *outIsXdJson = true;
-            return parseGdr2Binary(p, outMacro, outName);
+        MacroContentKind kind = detectMacroContent(p, importError);
+        switch (kind) {
+            case MacroContentKind::Gdr2Binary:
+                if (outIsXdJson) *outIsXdJson = true;
+                return parseGdr2Binary(p, outMacro, outName);
+            case MacroContentKind::GdrMsgpack:
+                if (outIsXdJson) *outIsXdJson = true;
+                return parseGdrMsgpack(p, outMacro, outName);
+            case MacroContentKind::JsonObject:
+                if (outIsXdJson) *outIsXdJson = true;
+                return parseXdJson(p, outMacro, outName);
+            case MacroContentKind::Unknown:
+            default:
+                if (importError.empty()) importError = "Unsupported macro format.";
+                return false;
         }
-        if (endsWith(lower, ".gdr.json") || ext == ".json") {
-            if (outIsXdJson) *outIsXdJson = true;
-            return parseXdJson(p, outMacro, outName);
-        }
-        if (ext == ".macro") {
-            std::ifstream f(p);
-            if (!f) return false;
-            if (!readMacroStream(f, outMacro)) return false;
-            outName = p.stem().string();
-            return true;
-        }
-        return false;
     }
 
     inline std::vector<MacroEntry> listEntries(bool coordsOnly = false) {
@@ -1821,36 +2219,33 @@ enum class ParseStatus { Ok, UnsupportedFormat, Invalid };
 static ParseStatus parseAnyMacro(fs::path const& path, std::vector<Action>& outMacro, std::string& outName, bool& outIsInputOnly) {
     Bot::importError.clear();
     outIsInputOnly = false;
-    std::string lowerFn = Bot::toLowerCopy(path.filename().string());
-    std::string ext = Bot::toLowerCopy(path.extension().string());
 
-    if (ext == ".macro") {
-        std::ifstream f(path);
-        if (!f) {
-            Bot::importError = "Could not open the selected file (check storage access).";
-            return ParseStatus::Invalid;
-        }
-        std::vector<Action> m;
-        if (!Bot::readMacroStream(f, m)) return ParseStatus::Invalid;
-        outName = Bot::clean(path.stem().string());
-        if (outName.empty()) outName = "imported";
-        outMacro = std::move(m);
-        outIsInputOnly = !Bot::hasCoords(outMacro);
-        return ParseStatus::Ok;
+    MacroContentKind kind = detectMacroContent(path, Bot::importError);
+    switch (kind) {
+        case MacroContentKind::Gdr2Binary:
+            if (!Bot::parseGdr2Binary(path, outMacro, outName)) {
+                return ParseStatus::UnsupportedFormat;
+            }
+            outIsInputOnly = true;
+            return ParseStatus::Ok;
+        case MacroContentKind::GdrMsgpack:
+            if (!Bot::parseGdrMsgpack(path, outMacro, outName)) {
+                return ParseStatus::UnsupportedFormat;
+            }
+            outIsInputOnly = true;
+            return ParseStatus::Ok;
+        case MacroContentKind::JsonObject:
+            if (!Bot::parseXdJson(path, outMacro, outName)) {
+                Bot::importError = "Unsupported macro format.";
+                return ParseStatus::Invalid;
+            }
+            outIsInputOnly = true;
+            return ParseStatus::Ok;
+        case MacroContentKind::Unknown:
+        default:
+            if (Bot::importError.empty()) Bot::importError = "Unsupported macro format.";
+            return ParseStatus::UnsupportedFormat;
     }
-    if (ext == ".gdr2" || ext == ".gdr" || Bot::isGdrBinaryHeader(path)) {
-        if (!Bot::parseGdr2Binary(path, outMacro, outName)) {
-            return Bot::importError.empty() ? ParseStatus::Invalid : ParseStatus::UnsupportedFormat;
-        }
-        outIsInputOnly = true;
-        return ParseStatus::Ok;
-    }
-    if (Bot::endsWith(lowerFn, ".gdr.json") || ext == ".json") {
-        if (!Bot::parseXdJson(path, outMacro, outName)) return ParseStatus::Invalid;
-        outIsInputOnly = true;
-        return ParseStatus::Ok;
-    }
-    return ParseStatus::Invalid;
 }
 
 static void applyOrWarnNoCoords(std::vector<Action> m, std::string const& name, bool saveCopy = false, bool forceInputOnly = false) {
