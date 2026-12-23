@@ -11,6 +11,7 @@
 #include <Geode/modify/CCScheduler.hpp>
 #include <Geode/modify/FMODAudioEngine.hpp>
 #include <fmod.hpp>
+#include <fmod_errors.h>
 #include <array>
 #include <bit>
 #include <filesystem>
@@ -1441,6 +1442,179 @@ namespace Bot {
     }
 }
 
+namespace BotMusic {
+    struct Track {
+        std::string path;
+        double bpm = 128.0;
+    };
+
+    inline std::vector<Track> playlist;
+    inline int currentIndex = -1;
+    inline bool isPlaying = false;
+    inline float pitch = 1.0f;
+    inline unsigned int durationMs = 0;
+    inline unsigned int positionMs = 0;
+    inline bool draggingSeek = false;
+
+    inline FMOD::Sound* sound = nullptr;
+    inline FMOD::Channel* channel = nullptr;
+
+    inline fs::path playlistFile() {
+        auto d = fs::path(Mod::get()->getSaveDir().string()) / "music";
+        std::error_code ec;
+        fs::create_directories(d, ec);
+        return d / "playlist.txt";
+    }
+
+    inline void savePlaylist() {
+        std::ofstream f(playlistFile(), std::ios::trunc);
+        if (!f) return;
+        for (auto const& t : playlist) {
+            f << t.bpm << '\t' << t.path << '\n';
+        }
+    }
+
+    inline void loadPlaylist() {
+        playlist.clear();
+        std::ifstream f(playlistFile());
+        if (!f) return;
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.empty()) continue;
+            auto p = line.find('\t');
+            if (p == std::string::npos) continue;
+            Track t;
+            try { t.bpm = std::stod(line.substr(0, p)); } catch (...) { t.bpm = 128.0; }
+            t.path = line.substr(p + 1);
+            std::error_code ec;
+            if (fs::exists(t.path, ec)) playlist.push_back(std::move(t));
+        }
+        if (!playlist.empty() && currentIndex < 0) currentIndex = 0;
+    }
+
+    inline void releaseSound() {
+        if (channel) {
+            channel->stop();
+            channel = nullptr;
+        }
+        if (sound) {
+            sound->release();
+            sound = nullptr;
+        }
+        durationMs = 0;
+        positionMs = 0;
+        isPlaying = false;
+    }
+
+    inline void applyPitch() {
+        if (!channel) return;
+        float rate = 44100.f;
+        if (sound) {
+            float defFreq = 44100.f;
+            if (sound->getDefaults(&defFreq, nullptr) == FMOD_OK && defFreq > 0.f) {
+                rate = defFreq;
+            }
+        }
+        channel->setFrequency(rate * pitch);
+    }
+
+    inline bool playIndex(int idx) {
+        if (idx < 0 || idx >= static_cast<int>(playlist.size())) return false;
+        auto engine = FMODAudioEngine::sharedEngine();
+        if (!engine || !engine->m_system) return false;
+
+        releaseSound();
+        currentIndex = idx;
+        auto const& tr = playlist[currentIndex];
+
+        FMOD_RESULT res = engine->m_system->createSound(
+            tr.path.c_str(),
+            FMOD_DEFAULT | FMOD_CREATESTREAM,
+            nullptr,
+            &sound
+        );
+        if (res != FMOD_OK || !sound) return false;
+
+        unsigned int len = 0;
+        sound->getLength(&len, FMOD_TIMEUNIT_MS);
+        durationMs = len;
+        positionMs = 0;
+
+        res = engine->m_system->playSound(sound, nullptr, false, &channel);
+        if (res != FMOD_OK || !channel) {
+            releaseSound();
+            return false;
+        }
+        applyPitch();
+        isPlaying = true;
+        return true;
+    }
+
+    inline void addAndPlayFile(fs::path const& p) {
+        if (playlist.empty()) loadPlaylist();
+        playlist.push_back(Track{p.string(), 128.0});
+        savePlaylist();
+        playIndex(static_cast<int>(playlist.size()) - 1);
+    }
+
+    inline void togglePause() {
+        if (!channel) {
+            if (!playlist.empty()) playIndex(std::max(0, currentIndex));
+            return;
+        }
+        bool paused = false;
+        channel->getPaused(&paused);
+        channel->setPaused(!paused);
+        isPlaying = paused;
+    }
+
+    inline void nextTrack() {
+        if (playlist.empty()) return;
+        playIndex((currentIndex + 1) % static_cast<int>(playlist.size()));
+    }
+
+    inline void prevTrack() {
+        if (playlist.empty()) return;
+        int n = static_cast<int>(playlist.size());
+        playIndex((currentIndex - 1 + n) % n);
+    }
+
+    inline void seekMs(unsigned int ms) {
+        if (!channel) return;
+        ms = std::min(ms, durationMs);
+        channel->setPosition(ms, FMOD_TIMEUNIT_MS);
+        positionMs = ms;
+    }
+
+    inline void seekDelta(int deltaMs) {
+        long long target = static_cast<long long>(positionMs) + deltaMs;
+        if (target < 0) target = 0;
+        seekMs(static_cast<unsigned int>(target));
+    }
+
+    inline void tick() {
+        if (!channel) return;
+        bool playingNow = false;
+        if (channel->isPlaying(&playingNow) != FMOD_OK || !playingNow) {
+            bool paused = false;
+            channel->getPaused(&paused);
+            if (!paused && isPlaying && !playlist.empty()) {
+                nextTrack();
+            }
+            return;
+        }
+        unsigned int pos = 0;
+        if (channel->getPosition(&pos, FMOD_TIMEUNIT_MS) == FMOD_OK && !draggingSeek) {
+            positionMs = pos;
+        }
+    }
+
+    inline std::string fmtTime(unsigned int ms) {
+        unsigned int sec = ms / 1000;
+        return fmt::format("{}:{:02d}", sec / 60, sec % 60);
+    }
+}
+
 namespace GatoPathFinder {
     struct State {
         bool running = false;
@@ -1709,6 +1883,7 @@ namespace GatoPathFinder {
 class $modify(BotFMODAudio, FMODAudioEngine) {
     void update(float dt) {
         FMODAudioEngine::update(dt);
+        BotMusic::tick();
         float pitch = 1.f;
         if (PlayLayer::get() && Bot::speedActive()) {
             pitch = static_cast<float>(Bot::speedValue());
@@ -1886,6 +2061,27 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
         GJBaseGameLayer::update(dt);
     }
 
+    void applyInputOnlyFixes(Action const& a, int f) {
+        if (a.down) Bot::fixStarted = true;
+        auto pl = a.p1 ? m_player1 : m_player2;
+        if (!pl || !Bot::fixStarted) return;
+        if (a.subframe > 0.25 && (f - a.frame) >= 1 && a.down) {
+            pl->m_yVelocity = static_cast<float>(pl->m_yVelocity * 0.985);
+        }
+        if (!std::isfinite(pl->m_yVelocity)) pl->m_yVelocity = 0.f;
+        if (!std::isfinite(pl->getRotation())) pl->setRotation(0.f);
+    }
+
+    void applyCoordFixes(Action const& a) {
+        if (a.down) Bot::fixStarted = true;
+        if (!a.fix || !Bot::fixStarted) return;
+        auto pl = a.p1 ? m_player1 : m_player2;
+        if (!pl) return;
+        pl->setPosition({a.x, a.y});
+        pl->setRotation(a.rot);
+        pl->m_yVelocity = a.yv;
+    }
+
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         if (PlayLayer::get()) {
             int rawF = static_cast<int>(m_gameState.m_currentProgress);
@@ -1908,22 +2104,29 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
                 }
                 Bot::lastFrame = f;
                 bool fixes = Bot::setBDef("input-fixes", true);
+                int prevActionFrame = -1;
+                int prevActionBtn = -1;
+                bool prevActionP1 = true;
+                bool prevActionDown = false;
                 while (Bot::idx < Bot::macro.size() && Bot::macro[Bot::idx].frame <= f) {
                     auto& a = Bot::macro[Bot::idx++];
                     if (Bot::inputOnlyMacro) {
+                        if (fixes &&
+                            a.frame == prevActionFrame && a.button == prevActionBtn &&
+                            a.p1 == prevActionP1 && a.down == prevActionDown) {
+                            continue;
+                        }
+                        prevActionFrame = a.frame;
+                        prevActionBtn = a.button;
+                        prevActionP1 = a.p1;
+                        prevActionDown = a.down;
+
+                        if (fixes) this->applyInputOnlyFixes(a, f);
                         Bot::injecting = true;
                         this->simulateImportedClick(a);
                         Bot::injecting = false;
                     } else {
-                        if (a.down) Bot::fixStarted = true;
-                        if (fixes && a.fix && Bot::fixStarted) {
-                            auto pl = a.p1 ? m_player1 : m_player2;
-                            if (pl) {
-                                pl->setPosition({a.x, a.y});
-                                pl->setRotation(a.rot);
-                                pl->m_yVelocity = a.yv;
-                            }
-                        }
+                        if (fixes) this->applyCoordFixes(a);
                         Bot::injecting = true;
                         this->handleButton(a.down, a.button, a.p1);
                         Bot::injecting = false;
@@ -2408,6 +2611,141 @@ protected:
     }
 };
 
+class MusicPlayerPopup : public BotBase {
+    CCLabelBMFont* m_timeLbl = nullptr;
+    CCLabelBMFont* m_pitchLbl = nullptr;
+    CCDrawNode* m_barFill = nullptr;
+    CCNode* m_barBg = nullptr;
+    TextInput* m_bpmInput = nullptr;
+    float m_barW = 310.f;
+
+    static void pickAudioFile() {
+        geode::utils::file::FilePickOptions opts;
+        opts.filters.push_back(geode::utils::file::FilePickOptions::Filter{
+            .description = "Audio files",
+            .files = {"*.mp3", "*.ogg", "*.wav", "*.flac", "*.m4a"},
+        });
+        geode::async::spawn(
+            geode::utils::file::pick(geode::utils::file::PickMode::OpenFile, std::move(opts)),
+            [](geode::utils::file::PickResult res) {
+                if (!res.isOk()) return;
+                auto picked = std::move(res).unwrap();
+                if (!picked.has_value()) return;
+                BotMusic::addAndPlayFile(fs::path(picked->string()));
+            }
+        );
+    }
+
+    void refreshBar() {
+        if (!m_barFill) return;
+        float ratio = BotMusic::durationMs > 0
+            ? std::clamp(static_cast<float>(BotMusic::positionMs) / static_cast<float>(BotMusic::durationMs), 0.f, 1.f)
+            : 0.f;
+        m_barFill->clear();
+        m_barFill->drawSolidRect({0.f, -4.f}, {m_barW * ratio, 4.f}, {0.25f, 0.85f, 1.f, 1.f});
+        if (m_timeLbl) {
+            m_timeLbl->setString(fmt::format("{} / {}",
+                BotMusic::fmtTime(BotMusic::positionMs),
+                BotMusic::fmtTime(BotMusic::durationMs)).c_str());
+        }
+        if (m_pitchLbl) {
+            m_pitchLbl->setString(fmt::format("{:.2f}x", BotMusic::pitch).c_str());
+        }
+    }
+
+    void updateTick(float) {
+        BotMusic::tick();
+        refreshBar();
+    }
+
+protected:
+    CCMenuItemSpriteExtra* addBtn(CCNode* spr, SEL_MenuHandler cb, CCPoint p) {
+        auto b = makeSoftButton(spr, this, cb, 225);
+        b->setPosition(p);
+        m_buttonMenu->addChild(b);
+        return b;
+    }
+
+    bool init() override {
+        const float W = 438.f, H = 250.f;
+        if (!initBase(W, H, "")) return false;
+        BotMusic::loadPlaylist();
+
+        m_barBg = makePanel(m_barW, 10.f, 140);
+        if (m_barBg) {
+            m_barBg->setPosition({W / 2.f, H - 72.f});
+            m_mainLayer->addChild(m_barBg);
+        }
+
+        m_barFill = CCDrawNode::create();
+        m_barFill->setPosition({W / 2.f - m_barW / 2.f, H - 72.f});
+        m_mainLayer->addChild(m_barFill, 2);
+
+        m_timeLbl = CCLabelBMFont::create("0:00 / 0:00", "bigFont.fnt");
+        m_timeLbl->setScale(.32f);
+        m_timeLbl->setPosition({W / 2.f, H - 94.f});
+        m_mainLayer->addChild(m_timeLbl);
+
+        addBtn(mkSpr("-5s", 46, "GJ_button_04.png", 22.f, .45f), menu_selector(MusicPlayerPopup::onBack5), {W / 2.f - 135.f, H - 132.f});
+        addBtn(mkSpr("<<", 46, "GJ_button_01.png", 22.f, .45f), menu_selector(MusicPlayerPopup::onPrev), {W / 2.f - 72.f, H - 132.f});
+        addBtn(mkSpr("||", 96, "GJ_button_01.png", 22.f, .45f), menu_selector(MusicPlayerPopup::onToggle), {W / 2.f, H - 132.f});
+        addBtn(mkSpr(">>", 46, "GJ_button_01.png", 22.f, .45f), menu_selector(MusicPlayerPopup::onNext), {W / 2.f + 72.f, H - 132.f});
+        addBtn(mkSpr("+5s", 46, "GJ_button_04.png", 22.f, .45f), menu_selector(MusicPlayerPopup::onFwd5), {W / 2.f + 135.f, H - 132.f});
+
+        m_pitchLbl = CCLabelBMFont::create("1.00x", "bigFont.fnt");
+        m_pitchLbl->setScale(.34f);
+        m_pitchLbl->setPosition({110.f, 64.f});
+        m_mainLayer->addChild(m_pitchLbl);
+        addBtn(mkSpr("-", 34, "GJ_button_04.png", 20.f, .45f), menu_selector(MusicPlayerPopup::onPitchDown), {178.f, 64.f});
+        addBtn(mkSpr("+", 34, "GJ_button_04.png", 20.f, .45f), menu_selector(MusicPlayerPopup::onPitchUp), {218.f, 64.f});
+
+        m_bpmInput = TextInput::create(74.f, "128");
+        m_bpmInput->setPosition({332.f, 64.f});
+        if (BotMusic::currentIndex >= 0 && BotMusic::currentIndex < static_cast<int>(BotMusic::playlist.size())) {
+            m_bpmInput->setString(fmt::format("{:.0f}", BotMusic::playlist[BotMusic::currentIndex].bpm));
+        }
+        m_mainLayer->addChild(m_bpmInput);
+        addBtn(mkSpr("Set", 46, "GJ_button_01.png", 20.f, .4f), menu_selector(MusicPlayerPopup::onSetBpm), {392.f, 64.f});
+
+        addBtn(mkSpr("+", 140, "GJ_button_02.png", 22.f, .45f), menu_selector(MusicPlayerPopup::onUpload), {W / 2.f - 82.f, 28.f});
+        addBtn(mkSpr(fmt::format("{}", BotMusic::playlist.size()).c_str(), 140, "GJ_button_01.png", 22.f, .45f),
+               menu_selector(MusicPlayerPopup::onCyclePlaylist), {W / 2.f + 82.f, 28.f});
+
+        refreshBar();
+        this->schedule(schedule_selector(MusicPlayerPopup::updateTick), 0.1f);
+        return true;
+    }
+
+    void onUpload(CCObject*) { pickAudioFile(); }
+    void onToggle(CCObject*) { BotMusic::togglePause(); refreshBar(); }
+    void onNext(CCObject*) { BotMusic::nextTrack(); refreshBar(); }
+    void onPrev(CCObject*) { BotMusic::prevTrack(); refreshBar(); }
+    void onBack5(CCObject*) { BotMusic::seekDelta(-5000); refreshBar(); }
+    void onFwd5(CCObject*) { BotMusic::seekDelta(5000); refreshBar(); }
+    void onPitchDown(CCObject*) { BotMusic::pitch = std::max(0.5f, BotMusic::pitch - 0.05f); BotMusic::applyPitch(); refreshBar(); }
+    void onPitchUp(CCObject*) { BotMusic::pitch = std::min(2.0f, BotMusic::pitch + 0.05f); BotMusic::applyPitch(); refreshBar(); }
+    void onSetBpm(CCObject*) {
+        if (BotMusic::currentIndex < 0 || BotMusic::currentIndex >= static_cast<int>(BotMusic::playlist.size())) return;
+        try {
+            double v = std::clamp(std::stod(std::string(m_bpmInput->getString())), 30.0, 300.0);
+            BotMusic::playlist[BotMusic::currentIndex].bpm = v;
+            BotMusic::savePlaylist();
+        } catch (...) {}
+    }
+    void onCyclePlaylist(CCObject*) {
+        if (BotMusic::playlist.empty()) { pickAudioFile(); return; }
+        BotMusic::nextTrack();
+        refreshBar();
+    }
+
+public:
+    static MusicPlayerPopup* create() {
+        auto r = new MusicPlayerPopup();
+        if (r->init()) { r->autorelease(); return r; }
+        delete r; return nullptr;
+    }
+};
+
 class ListPopup : public BotBase {
 protected:
     static constexpr int COLS = 2;
@@ -2823,6 +3161,10 @@ protected:
         auto stLbl = addLabel(st.c_str(), "bigFont.fnt", {W / 2, 22.f}, .27f);
         fitLabel(stLbl, 176.f, .27f);
 
+        auto noteSpr = CircleButtonSprite::create(
+            CCLabelBMFont::create("♪", "bigFont.fnt"), CircleBaseColor::Blue, CircleBaseSize::Small);
+        addBtn(noteSpr, menu_selector(BotPopup::onOpenMusic), {28.f, H - 24.f}, -1, 255);
+
         CCNode* gear = makeGearIcon();
         fitTo(gear, 30.f);
         addBtn(gear, menu_selector(BotPopup::onMoreSettings), {34.f, 22.f}, -1, 255);
@@ -2834,6 +3176,8 @@ protected:
         showPage();
         return true;
     }
+
+    void onOpenMusic(CCObject*) { MusicPlayerPopup::create()->show(); }
 
     void onInfo(CCObject*) {
         FLAlertLayer::create("soggy Bot",
