@@ -2642,7 +2642,18 @@ class MusicPlayerPopup : public BotBase {
             ? std::clamp(static_cast<float>(BotMusic::positionMs) / static_cast<float>(BotMusic::durationMs), 0.f, 1.f)
             : 0.f;
         m_barFill->clear();
-        m_barFill->drawSolidRect({0.f, -4.f}, {m_barW * ratio, 4.f}, {0.25f, 0.85f, 1.f, 1.f});
+        if (ratio > 0.0001f) {
+            float fillW = m_barW * ratio;
+            cocos2d::CCPoint rect[4] = {
+                {0.f, -4.f},
+                {fillW, -4.f},
+                {fillW, 4.f},
+                {0.f, 4.f},
+            };
+            cocos2d::ccColor4F fillColor = {0.25f, 0.85f, 1.f, 1.f};
+            cocos2d::ccColor4F borderColor = {0.f, 0.f, 0.f, 0.f};
+            m_barFill->drawPolygon(rect, 4, fillColor, 0.f, borderColor);
+        }
         if (m_timeLbl) {
             m_timeLbl->setString(fmt::format("{} / {}",
                 BotMusic::fmtTime(BotMusic::positionMs),
