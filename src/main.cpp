@@ -54,6 +54,35 @@ enum class MacroContentKind {
     Unknown,
 };
 
+static std::string formatUnsupportedMacroError(fs::path const& path) {
+    std::error_code ec;
+    auto fileSize = fs::file_size(path, ec);
+    std::uintmax_t sz = ec ? 0 : fileSize;
+
+    std::ifstream f(path, std::ios::binary);
+    unsigned char firstByte = 0;
+    bool hasByte = false;
+    if (f) {
+        char ch = 0;
+        if (f.get(ch)) {
+            firstByte = static_cast<unsigned char>(ch);
+            hasByte = true;
+        }
+    }
+
+    if (hasByte) {
+        return fmt::format(
+            "Unsupported macro format. (first byte: 0x{:02X}, size: {} bytes)",
+            firstByte,
+            sz
+        );
+    }
+    return fmt::format(
+        "Unsupported macro format. (first byte: none, size: {} bytes)",
+        sz
+    );
+}
+
 static MacroContentKind detectMacroContent(fs::path const& path, std::string& ioError) {
     std::ifstream f(path, std::ios::binary);
     if (!f) {
@@ -65,7 +94,7 @@ static MacroContentKind detectMacroContent(fs::path const& path, std::string& io
     f.read(buf, sizeof(buf));
     std::streamsize n = f.gcount();
     if (n <= 0) {
-        ioError = "Unsupported macro format.";
+        ioError = formatUnsupportedMacroError(path);
         return MacroContentKind::Unknown;
     }
 
@@ -92,7 +121,7 @@ static MacroContentKind detectMacroContent(fs::path const& path, std::string& io
         return MacroContentKind::JsonObject;
     }
 
-    ioError = "Unsupported macro format.";
+    ioError = formatUnsupportedMacroError(path);
     return MacroContentKind::Unknown;
 }
 
@@ -1292,6 +1321,23 @@ namespace Bot {
         importError.clear();
         if (outIsXdJson) *outIsXdJson = false;
 
+        if (toLowerCopy(p.extension().string()) == ".macro") {
+            std::ifstream f(p, std::ios::binary);
+            if (!f) {
+                importError = "Could not open macro file.";
+                return false;
+            }
+            std::vector<Action> m;
+            if (!readMacroStream(f, m)) {
+                importError = formatUnsupportedMacroError(p);
+                return false;
+            }
+            outName = clean(p.stem().string());
+            if (outName.empty()) outName = "imported";
+            outMacro = std::move(m);
+            return true;
+        }
+
         MacroContentKind kind = detectMacroContent(p, importError);
         switch (kind) {
             case MacroContentKind::Gdr2Binary:
@@ -1305,7 +1351,7 @@ namespace Bot {
                 return parseXdJson(p, outMacro, outName);
             case MacroContentKind::Unknown:
             default:
-                if (importError.empty()) importError = "Unsupported macro format.";
+                importError = formatUnsupportedMacroError(p);
                 return false;
         }
     }
@@ -2220,6 +2266,24 @@ static ParseStatus parseAnyMacro(fs::path const& path, std::vector<Action>& outM
     Bot::importError.clear();
     outIsInputOnly = false;
 
+    if (Bot::toLowerCopy(path.extension().string()) == ".macro") {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) {
+            Bot::importError = "Could not open macro file.";
+            return ParseStatus::Invalid;
+        }
+        std::vector<Action> m;
+        if (!Bot::readMacroStream(f, m)) {
+            Bot::importError = formatUnsupportedMacroError(path);
+            return ParseStatus::Invalid;
+        }
+        outName = Bot::clean(path.stem().string());
+        if (outName.empty()) outName = "imported";
+        outMacro = std::move(m);
+        outIsInputOnly = false;
+        return ParseStatus::Ok;
+    }
+
     MacroContentKind kind = detectMacroContent(path, Bot::importError);
     switch (kind) {
         case MacroContentKind::Gdr2Binary:
@@ -2236,14 +2300,14 @@ static ParseStatus parseAnyMacro(fs::path const& path, std::vector<Action>& outM
             return ParseStatus::Ok;
         case MacroContentKind::JsonObject:
             if (!Bot::parseXdJson(path, outMacro, outName)) {
-                Bot::importError = "Unsupported macro format.";
+                Bot::importError = formatUnsupportedMacroError(path);
                 return ParseStatus::Invalid;
             }
             outIsInputOnly = true;
             return ParseStatus::Ok;
         case MacroContentKind::Unknown:
         default:
-            if (Bot::importError.empty()) Bot::importError = "Unsupported macro format.";
+            Bot::importError = formatUnsupportedMacroError(path);
             return ParseStatus::UnsupportedFormat;
     }
 }
