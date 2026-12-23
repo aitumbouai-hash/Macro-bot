@@ -33,17 +33,39 @@
 using namespace geode::prelude;
 namespace fs = std::filesystem;
 
+// ============================================================================
+// Data Models & Format Detection
+// ============================================================================
+
 struct Action {
     int frame; int button; bool down; bool p1;
     double subframe = 0.0;
     float x = 0.f, y = 0.f, rot = 0.f, yv = 0.f;
     bool fix = false;
 };
-struct ThemeInfo { char const* tex; bool useCatBg; };
 
 struct MacroEntry {
     std::string displayName;
     fs::path fullPath;
+};
+
+enum class ThemeKind {
+    Cat,
+    GDStyle,
+    Geode,
+};
+
+enum class BackgroundStyle {
+    Cat,
+    Midnight,
+    Dusk,
+    PlainDark,
+};
+
+struct ThemeSpec {
+    ThemeKind kind = ThemeKind::Cat;
+    BackgroundStyle bgStyle = BackgroundStyle::Cat;
+    char const* popupTex = "square02_001.png";
 };
 
 namespace {
@@ -458,6 +480,10 @@ private:
     std::span<std::uint8_t const> m_data;
 };
 
+// ============================================================================
+// Theme & Surface Helpers
+// ============================================================================
+
 static void setNodeAlpha(CCNode* node, GLubyte alpha) {
     if (!node) return;
     if (auto rgba = dynamic_cast<CCRGBAProtocol*>(node)) {
@@ -471,23 +497,38 @@ static void setNodeAlpha(CCNode* node, GLubyte alpha) {
     }
 }
 
-static CCSprite* loadCatSprite() {
-    return CCSprite::create("cat_menu_bg.png"_spr);
+static bool hasSpriteFrame(char const* frameName) {
+    return frameName && CCSpriteFrameCache::get()->spriteFrameByName(frameName) != nullptr;
 }
 
-static CCNode* makeCatBackground(float w, float h) {
+static CCNode* trySpriteFrame(char const* frameName, float scale) {
+    if (!hasSpriteFrame(frameName)) return nullptr;
+    auto sprite = CCSprite::createWithSpriteFrameName(frameName);
+    if (sprite) sprite->setScale(scale);
+    return sprite;
+}
+
+static CCScale9Sprite* makeRoundedRect(float w, float h, ccColor3B color, GLubyte opacity) {
+    auto spr = CCScale9Sprite::create("square02_001.png", {0.f, 0.f, 80.f, 80.f});
+    if (!spr) return nullptr;
+    spr->setContentSize({w, h});
+    spr->setColor(color);
+    spr->setOpacity(opacity);
+    return spr;
+}
+
+static CCNode* makeRoundedClippedSurface(float w, float h, BackgroundStyle style) {
     auto root = CCNode::create();
     root->setContentSize({w, h});
     root->setAnchorPoint({0.f, 0.f});
     root->setPosition({0.f, 0.f});
 
-    auto border = CCScale9Sprite::create("square02_001.png", {0, 0, 80, 80});
-    border->setContentSize({w + 6.f, h + 6.f});
-    border->setAnchorPoint({0.5f, 0.5f});
-    border->setPosition({w * 0.5f, h * 0.5f});
-    border->setColor({235, 240, 255});
-    border->setOpacity(220);
-    root->addChild(border, -1);
+    // Subtle outer border frames the rounded surface without occluding its interior.
+    if (auto border = makeRoundedRect(w + 6.f, h + 6.f, {235, 240, 255}, 220)) {
+        border->setAnchorPoint({0.5f, 0.5f});
+        border->setPosition({w * 0.5f, h * 0.5f});
+        root->addChild(border, -1);
+    }
 
     auto clip = CCClippingNode::create();
     clip->setContentSize({w, h});
@@ -495,31 +536,68 @@ static CCNode* makeCatBackground(float w, float h) {
     clip->setPosition({0.f, 0.f});
     clip->setAlphaThreshold(0.05f);
 
-    auto stencil = CCScale9Sprite::create("square02_001.png", {0, 0, 80, 80});
-    stencil->setContentSize({w, h});
-    stencil->setAnchorPoint({0.5f, 0.5f});
-    stencil->setPosition({w * 0.5f, h * 0.5f});
-    clip->setStencil(stencil);
+    if (auto stencil = makeRoundedRect(w, h, {255, 255, 255}, 255)) {
+        stencil->setAnchorPoint({0.5f, 0.5f});
+        stencil->setPosition({w * 0.5f, h * 0.5f});
+        clip->setStencil(stencil);
+    }
 
-    if (auto bg = loadCatSprite()) {
-        auto cs = bg->getContentSize();
-        if (cs.width > 0.f && cs.height > 0.f) {
-            float scale = std::max(w / cs.width, h / cs.height);
-            bg->setScale(scale);
+    if (style == BackgroundStyle::Cat) {
+        if (auto bg = CCSprite::create("cat_menu_bg.png"_spr)) {
+            auto cs = bg->getContentSize();
+            if (cs.width > 0.f && cs.height > 0.f) {
+                bg->setScale(std::max(w / cs.width, h / cs.height));
+            }
+            bg->setPosition({w * 0.5f, h * 0.5f});
+            bg->setOpacity(255);
+            clip->addChild(bg, 0);
+        } else {
+            clip->addChild(CCLayerColor::create({18, 22, 34, 255}, w, h), 0);
         }
-        bg->setPosition({w * 0.5f, h * 0.5f});
-        bg->setOpacity(255);
-        clip->addChild(bg, 0);
+    } else if (style == BackgroundStyle::Midnight) {
+        clip->addChild(CCLayerColor::create({10, 18, 38, 255}, w, h), 0);
+    } else if (style == BackgroundStyle::Dusk) {
+        auto grad = CCLayerGradient::create({52, 24, 78, 255}, {14, 24, 58, 255});
+        grad->setContentSize({w, h});
+        clip->addChild(grad, 0);
     } else {
-        auto fallback = CCLayerColor::create({18, 22, 34, 255}, w, h);
-        clip->addChild(fallback, 0);
+        clip->addChild(CCLayerColor::create({22, 23, 26, 255}, w, h), 0);
     }
 
     root->addChild(clip, 0);
     return root;
 }
 
+static CCNode* makeGeodeWindowBackground(float w, float h) {
+    auto root = CCNode::create();
+    root->setContentSize({w, h});
+    root->setAnchorPoint({0.f, 0.f});
+    root->setPosition({0.f, 0.f});
+
+    // Thin accent-tinted border and dark charcoal body emulate a Geode mod inspector window.
+    if (auto frame = makeRoundedRect(w + 4.f, h + 4.f, {72, 148, 214}, 210)) {
+        frame->setAnchorPoint({0.5f, 0.5f});
+        frame->setPosition({w * 0.5f, h * 0.5f});
+        root->addChild(frame, -2);
+    }
+    if (auto body = makeRoundedRect(w, h, {24, 26, 31}, 252)) {
+        body->setAnchorPoint({0.5f, 0.5f});
+        body->setPosition({w * 0.5f, h * 0.5f});
+        root->addChild(body, -1);
+    }
+
+    auto divider = CCLayerColor::create({72, 148, 214, 150}, w - 28.f, 1.f);
+    divider->setPosition({14.f, h - 42.f});
+    root->addChild(divider, 0);
+
+    return root;
+}
+
 } // namespace
+
+// ============================================================================
+// Bot Core State & File I/O
+// ============================================================================
 
 namespace Bot {
     inline std::vector<Action> macro;
@@ -558,13 +636,6 @@ namespace Bot {
     inline bool endsWith(std::string const& s, std::string const& suffix) {
         return s.size() >= suffix.size() &&
                s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
-    }
-    inline bool isGdrBinaryHeader(fs::path const& path) {
-        std::ifstream f(path, std::ios::binary);
-        if (!f) return false;
-        char hdr[3]{};
-        f.read(hdr, 3);
-        return f.gcount() == 3 && hdr[0] == 'G' && hdr[1] == 'D' && hdr[2] == 'R';
     }
 
     static const std::unordered_set<int> s_decoIDs = {
@@ -821,12 +892,26 @@ namespace Bot {
         return m;
     }
 
-    inline ThemeInfo theme() {
+    inline BackgroundStyle backgroundStyle() {
+        if (!Mod::get()->hasSetting("background-style")) return BackgroundStyle::Cat;
+        auto name = Mod::get()->getSettingValue<std::string>("background-style");
+        if (name == "Midnight") return BackgroundStyle::Midnight;
+        if (name == "Dusk") return BackgroundStyle::Dusk;
+        if (name == "Plain Dark") return BackgroundStyle::PlainDark;
+        return BackgroundStyle::Cat;
+    }
+
+    inline ThemeSpec theme() {
         auto name = Mod::get()->hasSetting("theme")
             ? Mod::get()->getSettingValue<std::string>("theme")
             : std::string("Cat");
-        if (name == "GD Style") return {"GJ_square01.png", false};
-        return {"square02_001.png", true};
+        if (name == "GD Style") {
+            return {ThemeKind::GDStyle, backgroundStyle(), "GJ_square01.png"};
+        }
+        if (name == "Geode") {
+            return {ThemeKind::Geode, BackgroundStyle::PlainDark, "square02_001.png"};
+        }
+        return {ThemeKind::Cat, backgroundStyle(), "square02_001.png"};
     }
 
     inline fs::path dir() {
@@ -1442,178 +1527,9 @@ namespace Bot {
     }
 }
 
-namespace BotMusic {
-    struct Track {
-        std::string path;
-        double bpm = 128.0;
-    };
-
-    inline std::vector<Track> playlist;
-    inline int currentIndex = -1;
-    inline bool isPlaying = false;
-    inline float pitch = 1.0f;
-    inline unsigned int durationMs = 0;
-    inline unsigned int positionMs = 0;
-    inline bool draggingSeek = false;
-
-    inline FMOD::Sound* sound = nullptr;
-    inline FMOD::Channel* channel = nullptr;
-
-    inline fs::path playlistFile() {
-        auto d = fs::path(Mod::get()->getSaveDir().string()) / "music";
-        std::error_code ec;
-        fs::create_directories(d, ec);
-        return d / "playlist.txt";
-    }
-
-    inline void savePlaylist() {
-        std::ofstream f(playlistFile(), std::ios::trunc);
-        if (!f) return;
-        for (auto const& t : playlist) {
-            f << t.bpm << '\t' << t.path << '\n';
-        }
-    }
-
-    inline void loadPlaylist() {
-        playlist.clear();
-        std::ifstream f(playlistFile());
-        if (!f) return;
-        std::string line;
-        while (std::getline(f, line)) {
-            if (line.empty()) continue;
-            auto p = line.find('\t');
-            if (p == std::string::npos) continue;
-            Track t;
-            try { t.bpm = std::stod(line.substr(0, p)); } catch (...) { t.bpm = 128.0; }
-            t.path = line.substr(p + 1);
-            std::error_code ec;
-            if (fs::exists(t.path, ec)) playlist.push_back(std::move(t));
-        }
-        if (!playlist.empty() && currentIndex < 0) currentIndex = 0;
-    }
-
-    inline void releaseSound() {
-        if (channel) {
-            channel->stop();
-            channel = nullptr;
-        }
-        if (sound) {
-            sound->release();
-            sound = nullptr;
-        }
-        durationMs = 0;
-        positionMs = 0;
-        isPlaying = false;
-    }
-
-    inline void applyPitch() {
-        if (!channel) return;
-        float rate = 44100.f;
-        if (sound) {
-            float defFreq = 44100.f;
-            if (sound->getDefaults(&defFreq, nullptr) == FMOD_OK && defFreq > 0.f) {
-                rate = defFreq;
-            }
-        }
-        channel->setFrequency(rate * pitch);
-    }
-
-    inline bool playIndex(int idx) {
-        if (idx < 0 || idx >= static_cast<int>(playlist.size())) return false;
-        auto engine = FMODAudioEngine::sharedEngine();
-        if (!engine || !engine->m_system) return false;
-
-        releaseSound();
-        currentIndex = idx;
-        auto const& tr = playlist[currentIndex];
-
-        FMOD_RESULT res = engine->m_system->createSound(
-            tr.path.c_str(),
-            FMOD_DEFAULT | FMOD_CREATESTREAM,
-            nullptr,
-            &sound
-        );
-        if (res != FMOD_OK || !sound) return false;
-
-        unsigned int len = 0;
-        sound->getLength(&len, FMOD_TIMEUNIT_MS);
-        durationMs = len;
-        positionMs = 0;
-
-        res = engine->m_system->playSound(sound, nullptr, false, &channel);
-        if (res != FMOD_OK || !channel) {
-            releaseSound();
-            return false;
-        }
-        applyPitch();
-        isPlaying = true;
-        return true;
-    }
-
-    inline void addAndPlayFile(fs::path const& p) {
-        if (playlist.empty()) loadPlaylist();
-        playlist.push_back(Track{p.string(), 128.0});
-        savePlaylist();
-        playIndex(static_cast<int>(playlist.size()) - 1);
-    }
-
-    inline void togglePause() {
-        if (!channel) {
-            if (!playlist.empty()) playIndex(std::max(0, currentIndex));
-            return;
-        }
-        bool paused = false;
-        channel->getPaused(&paused);
-        channel->setPaused(!paused);
-        isPlaying = paused;
-    }
-
-    inline void nextTrack() {
-        if (playlist.empty()) return;
-        playIndex((currentIndex + 1) % static_cast<int>(playlist.size()));
-    }
-
-    inline void prevTrack() {
-        if (playlist.empty()) return;
-        int n = static_cast<int>(playlist.size());
-        playIndex((currentIndex - 1 + n) % n);
-    }
-
-    inline void seekMs(unsigned int ms) {
-        if (!channel) return;
-        ms = std::min(ms, durationMs);
-        channel->setPosition(ms, FMOD_TIMEUNIT_MS);
-        positionMs = ms;
-    }
-
-    inline void seekDelta(int deltaMs) {
-        long long target = static_cast<long long>(positionMs) + deltaMs;
-        if (target < 0) target = 0;
-        seekMs(static_cast<unsigned int>(target));
-    }
-
-    inline void tick() {
-        if (!channel) return;
-        bool playingNow = false;
-        if (channel->isPlaying(&playingNow) != FMOD_OK || !playingNow) {
-            bool paused = false;
-            channel->getPaused(&paused);
-            if (!paused && isPlaying && !playlist.empty()) {
-                nextTrack();
-            }
-            return;
-        }
-        unsigned int pos = 0;
-        if (channel->getPosition(&pos, FMOD_TIMEUNIT_MS) == FMOD_OK && !draggingSeek) {
-            positionMs = pos;
-        }
-    }
-
-    inline std::string fmtTime(unsigned int ms) {
-        unsigned int sec = ms / 1000;
-        return fmt::format("{}:{:02d}", sec / 60, sec % 60);
-    }
-}
+// ============================================================================
+// PathFinder
+// ============================================================================
 
 namespace GatoPathFinder {
     struct State {
@@ -1880,10 +1796,13 @@ namespace GatoPathFinder {
     }
 }
 
+// ============================================================================
+// Game Hooks
+// ============================================================================
+
 class $modify(BotFMODAudio, FMODAudioEngine) {
     void update(float dt) {
         FMODAudioEngine::update(dt);
-        BotMusic::tick();
         float pitch = 1.f;
         if (PlayLayer::get() && Bot::speedActive()) {
             pitch = static_cast<float>(Bot::speedValue());
@@ -2234,7 +2153,7 @@ class $modify(BotPlayLayer, PlayLayer) {
         dot->setVisible(showDot);
         if (showDot) {
             auto win = CCDirector::get()->getWinSize();
-            dot->drawDot({10.f, win.height - 10.f}, 4.5f, {0.f, 1.f, 0.f, 1.f});
+            dot->drawDot({10.f, win.height - 10.f}, 4.5f, {1.f, 0.f, 0.f, 1.f});
         }
 
         auto wm = this->getChildByID("gato-watermark"_spr);
@@ -2370,18 +2289,14 @@ class $modify(BotEnd, EndLevelLayer) {
     }
 };
 
+// ============================================================================
+// UI Icons & File Picking
+// ============================================================================
+
 static ButtonSprite* mkSpr(char const* t, int w, char const* tex, float h = 30.f, float sc = .7f, GLubyte alpha = 215) {
     auto spr = ButtonSprite::create(t, w, true, "goldFont.fnt", tex, h, sc);
     setNodeAlpha(spr, alpha);
     return spr;
-}
-static CCNode* frameIcon(char const* frame, float scale) {
-    if (CCSpriteFrameCache::get()->spriteFrameByName(frame)) {
-        auto s = CCSprite::createWithSpriteFrameName(frame);
-        s->setScale(scale);
-        return s;
-    }
-    return nullptr;
 }
 static void fitTo(CCNode* n, float diameter) {
     float w = n->getContentSize().width;
@@ -2419,7 +2334,7 @@ static CCNode* makeTrashIcon() {
 }
 
 static CCNode* makeFolderIcon() {
-    if (auto spr = frameIcon("folderIcon_001.png", .52f)) return spr;
+    if (auto spr = trySpriteFrame("folderIcon_001.png", .52f)) return spr;
     const float R = 15.f;
     auto box = CCNode::create();
     box->setContentSize({R * 2, R * 2});
@@ -2441,7 +2356,7 @@ static CCNode* makeFolderIcon() {
 }
 
 static CCNode* makeGearIcon() {
-    if (auto spr = frameIcon("GJ_optionsBtn_001.png", .52f)) return spr;
+    if (auto spr = trySpriteFrame("GJ_optionsBtn_001.png", .52f)) return spr;
     const float S = 28.f;
     auto box = CCNode::create();
     box->setContentSize({S, S});
@@ -2573,17 +2488,29 @@ static void pickMacroFile() {
     );
 }
 
+// ============================================================================
+// Popup Base & Sub-Popups
+// ============================================================================
+
 class BotBase : public Popup {
 protected:
+    ThemeSpec m_theme{};
+
     bool initBase(float w, float h, char const* title) {
-        auto th = Bot::theme();
-        if (!Popup::init(w, h, th.tex)) return false;
-        if (th.useCatBg) {
-            if (m_bgSprite) {
-                m_bgSprite->setVisible(false);
-            }
+        m_theme = Bot::theme();
+        if (!Popup::init(w, h, m_theme.popupTex)) return false;
+
+        if (m_theme.kind == ThemeKind::Geode) {
+            if (m_bgSprite) m_bgSprite->setVisible(false);
             if (m_mainLayer) {
-                auto catBg = makeCatBackground(w, h);
+                auto winBg = makeGeodeWindowBackground(w, h);
+                winBg->setID("geode-window-bg"_spr);
+                m_mainLayer->addChild(winBg, -10);
+            }
+        } else if (m_theme.kind == ThemeKind::Cat) {
+            if (m_bgSprite) m_bgSprite->setVisible(false);
+            if (m_mainLayer) {
+                auto catBg = makeRoundedClippedSurface(w, h, m_theme.bgStyle);
                 catBg->setID("cat-menu-bg"_spr);
                 m_mainLayer->addChild(catBg, -10);
             }
@@ -2592,168 +2519,38 @@ protected:
             m_bgSprite->setColor({255, 255, 255});
             m_bgSprite->setOpacity(225);
         }
+
         this->setTitle(title);
+        if (m_theme.kind == ThemeKind::Geode && m_title) {
+            m_title->setColor({148, 206, 255});
+        }
         return true;
     }
-    static CCNode* makePanel(float w, float h, GLubyte opacity = 80) {
-        if (Bot::theme().useCatBg) return nullptr;
-        auto p = CCScale9Sprite::create("square02_001.png", {0, 0, 80, 80});
-        p->setContentSize({w, h});
-        p->setColor({10, 12, 18});
-        p->setOpacity(opacity);
-        return p;
+
+    CCNode* makePanel(float w, float h, GLubyte opacity = 80) const {
+        if (m_theme.kind == ThemeKind::Cat) return nullptr;
+        if (m_theme.kind == ThemeKind::Geode) {
+            // Card-style panels stay slightly lighter than the window body for hierarchy.
+            return makeRoundedRect(w, h, {42, 46, 54}, std::max<GLubyte>(opacity, 175));
+        }
+        return makeRoundedRect(w, h, {10, 12, 18}, opacity);
     }
-    static CCMenuItemSpriteExtra* makeSoftButton(
+
+    CCScale9Sprite* makeCatButtonBackdrop(float w, float h) const {
+        if (m_theme.kind != ThemeKind::Cat) return nullptr;
+        return makeRoundedRect(w, h, {0, 0, 0}, 51);
+    }
+
+    CCMenuItemSpriteExtra* makeSoftButton(
         CCNode* spr, CCObject* target, SEL_MenuHandler cb, GLubyte alpha = 210
-    ) {
+    ) const {
         setNodeAlpha(spr, alpha);
-        return CCMenuItemSpriteExtra::create(spr, target, cb);
-    }
-};
-
-class MusicPlayerPopup : public BotBase {
-    CCLabelBMFont* m_timeLbl = nullptr;
-    CCLabelBMFont* m_pitchLbl = nullptr;
-    CCDrawNode* m_barFill = nullptr;
-    CCNode* m_barBg = nullptr;
-    TextInput* m_bpmInput = nullptr;
-    float m_barW = 310.f;
-
-    static void pickAudioFile() {
-        geode::utils::file::FilePickOptions opts;
-        opts.filters.push_back(geode::utils::file::FilePickOptions::Filter{
-            .description = "Audio files",
-            .files = {"*.mp3", "*.ogg", "*.wav", "*.flac", "*.m4a"},
-        });
-        geode::async::spawn(
-            geode::utils::file::pick(geode::utils::file::PickMode::OpenFile, std::move(opts)),
-            [](geode::utils::file::PickResult res) {
-                if (!res.isOk()) return;
-                auto picked = std::move(res).unwrap();
-                if (!picked.has_value()) return;
-                BotMusic::addAndPlayFile(fs::path(picked->string()));
+        if (m_theme.kind == ThemeKind::Geode) {
+            if (auto rgba = dynamic_cast<CCRGBAProtocol*>(spr)) {
+                rgba->setColor({72, 148, 214});
             }
-        );
-    }
-
-    void refreshBar() {
-        if (!m_barFill) return;
-        float ratio = BotMusic::durationMs > 0
-            ? std::clamp(static_cast<float>(BotMusic::positionMs) / static_cast<float>(BotMusic::durationMs), 0.f, 1.f)
-            : 0.f;
-        m_barFill->clear();
-        if (ratio > 0.0001f) {
-            float fillW = m_barW * ratio;
-            cocos2d::CCPoint rect[4] = {
-                {0.f, -4.f},
-                {fillW, -4.f},
-                {fillW, 4.f},
-                {0.f, 4.f},
-            };
-            cocos2d::ccColor4F fillColor = {0.25f, 0.85f, 1.f, 1.f};
-            cocos2d::ccColor4F borderColor = {0.f, 0.f, 0.f, 0.f};
-            m_barFill->drawPolygon(rect, 4, fillColor, 0.f, borderColor);
         }
-        if (m_timeLbl) {
-            m_timeLbl->setString(fmt::format("{} / {}",
-                BotMusic::fmtTime(BotMusic::positionMs),
-                BotMusic::fmtTime(BotMusic::durationMs)).c_str());
-        }
-        if (m_pitchLbl) {
-            m_pitchLbl->setString(fmt::format("{:.2f}x", BotMusic::pitch).c_str());
-        }
-    }
-
-    void updateTick(float) {
-        BotMusic::tick();
-        refreshBar();
-    }
-
-protected:
-    CCMenuItemSpriteExtra* addBtn(CCNode* spr, SEL_MenuHandler cb, CCPoint p) {
-        auto b = makeSoftButton(spr, this, cb, 225);
-        b->setPosition(p);
-        m_buttonMenu->addChild(b);
-        return b;
-    }
-
-    bool init() override {
-        const float W = 438.f, H = 250.f;
-        if (!initBase(W, H, "")) return false;
-        BotMusic::loadPlaylist();
-
-        m_barBg = makePanel(m_barW, 10.f, 140);
-        if (m_barBg) {
-            m_barBg->setPosition({W / 2.f, H - 72.f});
-            m_mainLayer->addChild(m_barBg);
-        }
-
-        m_barFill = CCDrawNode::create();
-        m_barFill->setPosition({W / 2.f - m_barW / 2.f, H - 72.f});
-        m_mainLayer->addChild(m_barFill, 2);
-
-        m_timeLbl = CCLabelBMFont::create("0:00 / 0:00", "bigFont.fnt");
-        m_timeLbl->setScale(.32f);
-        m_timeLbl->setPosition({W / 2.f, H - 94.f});
-        m_mainLayer->addChild(m_timeLbl);
-
-        addBtn(mkSpr("-5s", 46, "GJ_button_04.png", 22.f, .45f), menu_selector(MusicPlayerPopup::onBack5), {W / 2.f - 135.f, H - 132.f});
-        addBtn(mkSpr("<<", 46, "GJ_button_01.png", 22.f, .45f), menu_selector(MusicPlayerPopup::onPrev), {W / 2.f - 72.f, H - 132.f});
-        addBtn(mkSpr("||", 96, "GJ_button_01.png", 22.f, .45f), menu_selector(MusicPlayerPopup::onToggle), {W / 2.f, H - 132.f});
-        addBtn(mkSpr(">>", 46, "GJ_button_01.png", 22.f, .45f), menu_selector(MusicPlayerPopup::onNext), {W / 2.f + 72.f, H - 132.f});
-        addBtn(mkSpr("+5s", 46, "GJ_button_04.png", 22.f, .45f), menu_selector(MusicPlayerPopup::onFwd5), {W / 2.f + 135.f, H - 132.f});
-
-        m_pitchLbl = CCLabelBMFont::create("1.00x", "bigFont.fnt");
-        m_pitchLbl->setScale(.34f);
-        m_pitchLbl->setPosition({110.f, 64.f});
-        m_mainLayer->addChild(m_pitchLbl);
-        addBtn(mkSpr("-", 34, "GJ_button_04.png", 20.f, .45f), menu_selector(MusicPlayerPopup::onPitchDown), {178.f, 64.f});
-        addBtn(mkSpr("+", 34, "GJ_button_04.png", 20.f, .45f), menu_selector(MusicPlayerPopup::onPitchUp), {218.f, 64.f});
-
-        m_bpmInput = TextInput::create(74.f, "128");
-        m_bpmInput->setPosition({332.f, 64.f});
-        if (BotMusic::currentIndex >= 0 && BotMusic::currentIndex < static_cast<int>(BotMusic::playlist.size())) {
-            m_bpmInput->setString(fmt::format("{:.0f}", BotMusic::playlist[BotMusic::currentIndex].bpm));
-        }
-        m_mainLayer->addChild(m_bpmInput);
-        addBtn(mkSpr("Set", 46, "GJ_button_01.png", 20.f, .4f), menu_selector(MusicPlayerPopup::onSetBpm), {392.f, 64.f});
-
-        addBtn(mkSpr("+", 140, "GJ_button_02.png", 22.f, .45f), menu_selector(MusicPlayerPopup::onUpload), {W / 2.f - 82.f, 28.f});
-        addBtn(mkSpr(fmt::format("{}", BotMusic::playlist.size()).c_str(), 140, "GJ_button_01.png", 22.f, .45f),
-               menu_selector(MusicPlayerPopup::onCyclePlaylist), {W / 2.f + 82.f, 28.f});
-
-        refreshBar();
-        this->schedule(schedule_selector(MusicPlayerPopup::updateTick), 0.1f);
-        return true;
-    }
-
-    void onUpload(CCObject*) { pickAudioFile(); }
-    void onToggle(CCObject*) { BotMusic::togglePause(); refreshBar(); }
-    void onNext(CCObject*) { BotMusic::nextTrack(); refreshBar(); }
-    void onPrev(CCObject*) { BotMusic::prevTrack(); refreshBar(); }
-    void onBack5(CCObject*) { BotMusic::seekDelta(-5000); refreshBar(); }
-    void onFwd5(CCObject*) { BotMusic::seekDelta(5000); refreshBar(); }
-    void onPitchDown(CCObject*) { BotMusic::pitch = std::max(0.5f, BotMusic::pitch - 0.05f); BotMusic::applyPitch(); refreshBar(); }
-    void onPitchUp(CCObject*) { BotMusic::pitch = std::min(2.0f, BotMusic::pitch + 0.05f); BotMusic::applyPitch(); refreshBar(); }
-    void onSetBpm(CCObject*) {
-        if (BotMusic::currentIndex < 0 || BotMusic::currentIndex >= static_cast<int>(BotMusic::playlist.size())) return;
-        try {
-            double v = std::clamp(std::stod(std::string(m_bpmInput->getString())), 30.0, 300.0);
-            BotMusic::playlist[BotMusic::currentIndex].bpm = v;
-            BotMusic::savePlaylist();
-        } catch (...) {}
-    }
-    void onCyclePlaylist(CCObject*) {
-        if (BotMusic::playlist.empty()) { pickAudioFile(); return; }
-        BotMusic::nextTrack();
-        refreshBar();
-    }
-
-public:
-    static MusicPlayerPopup* create() {
-        auto r = new MusicPlayerPopup();
-        if (r->init()) { r->autorelease(); return r; }
-        delete r; return nullptr;
+        return CCMenuItemSpriteExtra::create(spr, target, cb);
     }
 };
 
@@ -2790,10 +2587,10 @@ protected:
         m_mainLayer->addChild(h);
 
         if (pages > 1) {
-            CCNode* pSpr = frameIcon("GJ_arrow_01_001.png", .55f);
+            CCNode* pSpr = trySpriteFrame("GJ_arrow_01_001.png", .55f);
             if (!pSpr) pSpr = mkSpr("<", 40, "GJ_button_04.png", 24.f, .6f);
             CCNode* nSpr = nullptr;
-            if (CCSpriteFrameCache::get()->spriteFrameByName("GJ_arrow_01_001.png")) {
+            if (hasSpriteFrame("GJ_arrow_01_001.png")) {
                 auto s = CCSprite::createWithSpriteFrameName("GJ_arrow_01_001.png");
                 s->setFlipX(true); s->setScale(.55f);
                 nSpr = s;
@@ -2827,8 +2624,24 @@ protected:
             m_mainLayer->addChild(l);
             m_dyn.push_back(l);
         }
+
+        size_t pageStart = static_cast<size_t>(m_page) * PER_PAGE;
+        int onPage = static_cast<int>(std::min<size_t>(PER_PAGE, m_items.size() - pageStart));
+        if (onPage > 0) {
+            int rowsOnPage = (onPage + COLS - 1) / COLS;
+            float topY = m_H - 66.f;
+            float botY = m_H - 66.f - 34.f * (rowsOnPage - 1);
+            float panelH = (topY - botY) + 42.f;
+            float panelY = (topY + botY) * 0.5f;
+            if (auto backdrop = makeCatButtonBackdrop(362.f, panelH)) {
+                backdrop->setPosition({LW / 2.f, panelY});
+                m_mainLayer->addChild(backdrop, -1);
+                m_dyn.push_back(backdrop);
+            }
+        }
+
         for (int i = 0; i < PER_PAGE; i++) {
-            size_t k = static_cast<size_t>(m_page) * PER_PAGE + i;
+            size_t k = pageStart + i;
             if (k >= m_items.size()) break;
             int r = i / COLS, c = i % COLS;
             auto spr = mkSpr(" ", 164, m_tex, 30.f, .6f, 215);
@@ -2837,7 +2650,7 @@ protected:
             fitLabel(lbl, cw - 22.f, .44f);
             lbl->setPosition({cw / 2, spr->getContentSize().height / 2 + 1.f});
             spr->addChild(lbl);
-            auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(ListPopup::onRowBtn));
+            auto btn = makeSoftButton(spr, this, menu_selector(ListPopup::onRowBtn), 215);
             float x = LW / 2 + (c == 0 ? -1.f : 1.f) * (cw / 2 + 7.f);
             float y = m_H - 66.f - 34.f * r;
             btn->setPosition({x, y});
@@ -2899,6 +2712,12 @@ protected:
         m_input->setPosition({sz.width / 2, sz.height / 2 + 14});
         m_input->setString(Bot::levelName());
         m_mainLayer->addChild(m_input);
+
+        if (auto backdrop = makeCatButtonBackdrop(236.f, 46.f)) {
+            backdrop->setPosition({sz.width / 2.f, 34.f});
+            m_mainLayer->addChild(backdrop, -1);
+        }
+
         auto cancel = makeSoftButton(mkSpr("Cancel", 92, "GJ_button_06.png"), this, menu_selector(SavePopup::onCancel), 215);
         auto ok = makeSoftButton(mkSpr("Save", 92, "GJ_button_01.png"), this, menu_selector(SavePopup::onSave), 215);
         cancel->setPosition({sz.width / 2 - 62, 34});
@@ -3000,6 +2819,9 @@ protected:
         l->setScale(scale);
         if (left) l->setAnchorPoint({0.f, .5f});
         l->setPosition(p);
+        if (m_theme.kind == ThemeKind::Geode && std::string(font) == "goldFont.fnt") {
+            l->setColor({148, 206, 255});
+        }
         m_mainLayer->addChild(l);
         return reg(pg, l);
     }
@@ -3028,7 +2850,7 @@ protected:
         float x = cx - (sumW + gaps) / 2.f;
         for (auto& it : items) {
             float w = it.node->getContentSize().width * it.node->getScale();
-            auto b = CCMenuItemSpriteExtra::create(it.node, this, it.cb);
+            auto b = makeSoftButton(it.node, this, it.cb, 220);
             b->setPosition({x + w / 2.f, y});
             m_buttonMenu->addChild(b);
             reg(pg, b);
@@ -3036,7 +2858,7 @@ protected:
         }
     }
     CCNode* arrowSpr(bool flip, float sc = .48f) {
-        if (CCSpriteFrameCache::get()->spriteFrameByName("GJ_arrow_01_001.png")) {
+        if (hasSpriteFrame("GJ_arrow_01_001.png")) {
             auto s = CCSprite::createWithSpriteFrameName("GJ_arrow_01_001.png");
             s->setFlipX(flip);
             s->setScale(sc);
@@ -3046,9 +2868,12 @@ protected:
     }
     void drawDots() {
         m_dots->clear();
+        ccColor4F activeCol = (m_theme.kind == ThemeKind::Geode)
+            ? ccc4f(0.28f, 0.58f, 0.84f, 1.f)
+            : ccc4f(1.f, .86f, .25f, 1.f);
         for (int i = 0; i < PAGE_COUNT; i++) {
             m_dots->drawDot({(i - 1.f) * 14.f, 0.f}, 2.6f,
-                i == m_curPage ? ccc4f(1.f, .86f, .25f, 1.f) : ccc4f(.55f, .58f, .65f, .85f));
+                i == m_curPage ? activeCol : ccc4f(.55f, .58f, .65f, .85f));
         }
     }
     void showPage() {
@@ -3071,7 +2896,7 @@ protected:
         fitLabel(actLbl, 64.f, .26f);
         addLabel("MACRO", "goldFont.fnt", {LCX, 234.f}, .54f);
 
-        CCNode* infoSpr = frameIcon("GJ_infoIcon_001.png", .56f);
+        CCNode* infoSpr = trySpriteFrame("GJ_infoIcon_001.png", .56f);
         if (!infoSpr) infoSpr = mkSpr("?", 22, "GJ_button_04.png", 18.f, .5f, 215);
         addBtn(infoSpr, menu_selector(BotPopup::onInfo), {206.f, 234.f}, -1, 230);
 
@@ -3172,10 +2997,6 @@ protected:
         auto stLbl = addLabel(st.c_str(), "bigFont.fnt", {W / 2, 22.f}, .27f);
         fitLabel(stLbl, 176.f, .27f);
 
-        auto noteSpr = CircleButtonSprite::create(
-            CCLabelBMFont::create("♪", "bigFont.fnt"), CircleBaseColor::Blue, CircleBaseSize::Small);
-        addBtn(noteSpr, menu_selector(BotPopup::onOpenMusic), {28.f, H - 24.f}, -1, 255);
-
         CCNode* gear = makeGearIcon();
         fitTo(gear, 30.f);
         addBtn(gear, menu_selector(BotPopup::onMoreSettings), {34.f, 22.f}, -1, 255);
@@ -3187,8 +3008,6 @@ protected:
         showPage();
         return true;
     }
-
-    void onOpenMusic(CCObject*) { MusicPlayerPopup::create()->show(); }
 
     void onInfo(CCObject*) {
         FLAlertLayer::create("soggy Bot",
