@@ -144,17 +144,6 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
         GJBaseGameLayer::update(dt);
     }
 
-    void applyInputOnlyFixes(Action const& a, int f) {
-        if (a.down) Bot::fixStarted = true;
-        auto pl = a.p1 ? m_player1 : m_player2;
-        if (!pl || !Bot::fixStarted) return;
-        if (a.subframe > 0.25 && (f - a.frame) >= 1 && a.down) {
-            pl->m_yVelocity = static_cast<float>(pl->m_yVelocity * 0.985);
-        }
-        if (!std::isfinite(pl->m_yVelocity)) pl->m_yVelocity = 0.f;
-        if (!std::isfinite(pl->getRotation())) pl->setRotation(0.f);
-    }
-
     void applyCoordFixes(Action const& a) {
         if (a.down) Bot::fixStarted = true;
         if (!a.fix || !Bot::fixStarted) return;
@@ -187,24 +176,9 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
                 }
                 Bot::lastFrame = f;
                 bool fixes = Bot::setBDef("input-fixes", true);
-                int prevActionFrame = -1;
-                int prevActionBtn = -1;
-                bool prevActionP1 = true;
-                bool prevActionDown = false;
                 while (Bot::idx < Bot::macro.size() && Bot::macro[Bot::idx].frame <= f) {
                     auto& a = Bot::macro[Bot::idx++];
                     if (Bot::inputOnlyMacro) {
-                        if (fixes &&
-                            a.frame == prevActionFrame && a.button == prevActionBtn &&
-                            a.p1 == prevActionP1 && a.down == prevActionDown) {
-                            continue;
-                        }
-                        prevActionFrame = a.frame;
-                        prevActionBtn = a.button;
-                        prevActionP1 = a.p1;
-                        prevActionDown = a.down;
-
-                        if (fixes) this->applyInputOnlyFixes(a, f);
                         Bot::injecting = true;
                         this->simulateImportedClick(a);
                         Bot::injecting = false;
