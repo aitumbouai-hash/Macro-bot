@@ -157,7 +157,7 @@ class $modify(BotGJBGL, GJBaseGameLayer) {
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         if (PlayLayer::get()) {
             int rawF = static_cast<int>(m_gameState.m_currentProgress);
-            int f = rawF;
+            int f = Bot::inputOnlyMacro ? (rawF / 2) : rawF;
 
             if (Bot::recording) {
                 if (f < Bot::lastFrame)
